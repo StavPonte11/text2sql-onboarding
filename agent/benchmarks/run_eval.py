@@ -42,6 +42,8 @@ import uuid
 import warnings
 from typing import Any
 
+import sqlglot
+
 warnings.filterwarnings("ignore")
 logging.disable(logging.WARNING)
 
@@ -53,6 +55,38 @@ from agent.utils import sql_executor  # noqa: E402
 
 HERE = pathlib.Path(__file__).parent
 JEEN_CAP = sql_executor.JEEN_MAX_ROWS
+
+# --strip-agent-limit: the query builder tends to end every query with LIMIT 100, which cuts any answer over 100 rows.
+# With the flag, the outermost LIMIT of 100 or more (that default cap, not a "top 5") is removed from the SQL the
+# refiner runs and from the SQL that is scored, so only REFINER_PREVIEW_ROWS limits what the refiner sees.
+STRIP_FROM = 100
+_strip_agent_limit = False
+
+
+def drop_agent_limit(sql: str) -> str:
+    if not _strip_agent_limit or not sql:
+        return sql
+    try:
+        tree = sqlglot.parse_one(sql, read="postgres")
+        limit = tree.args.get("limit")
+        if limit is None or int(limit.expression.this) < STRIP_FROM:
+            return sql
+        tree.set("limit", None)
+        return tree.sql(dialect="postgres")
+    except Exception:
+        return sql
+
+
+_original_execute = sql_executor.execute
+
+
+async def _execute_without_agent_limit(sql, runtime_flags, connection_id, trino=None, **kw):
+    if trino is not None:
+        kw["trino"] = trino
+    return await _original_execute(drop_agent_limit(sql), runtime_flags, connection_id, **kw)
+
+
+sql_executor.execute = _execute_without_agent_limit
 
 # ── measurement ───────────────────────────────────────────────────────────────
 
@@ -205,7 +239,7 @@ async def draft(case: dict, base_flags: dict) -> dict:
     result.update(draft_seconds=round(time.time() - started, 1), draft_tokens=tokens.calls,
                   state={k: state.get(k) for k in keep})
     if result["draft_sql"]:
-        sc = await score(result["draft_sql"], case["gold_sql"], case["connection_id"])
+        sc = await score(drop_agent_limit(result["draft_sql"]), case["gold_sql"], case["connection_id"])
         result.update(draft_correct=sc["correct"], draft_correct_strict=sc["correct_strict"],
                       draft_score_error=sc["score_error"])
     else:
@@ -228,7 +262,7 @@ async def refine(case: dict, d: dict) -> dict:
         rec.update(final_sql="", satisfied=False, escalation="", error=f"{type(e).__name__}: {str(e)[:300]}")
     rec.update(seconds=round(time.time() - started, 1), rounds=rounds, tokens=tokens.calls)
     if rec["final_sql"]:
-        rec.update(await score(rec["final_sql"], case["gold_sql"], case["connection_id"]))
+        rec.update(await score(drop_agent_limit(rec["final_sql"]), case["gold_sql"], case["connection_id"]))
     else:
         rec.update(correct=False, correct_strict=False, score_error=rec["error"] or "no SQL")
     return rec
@@ -356,7 +390,11 @@ async def main() -> None:
     p.add_argument("--limit", type=int, help="only the first N questions (smoke test)")
     p.add_argument("--concurrency", type=int, default=4)
     p.add_argument("--rescore", action="store_true", help="re-score the saved SQL of this run (no LLM calls) and report")
+    p.add_argument("--strip-agent-limit", action="store_true",
+                   help=f"remove the agent's own outer LIMIT (>= {STRIP_FROM}) before running and scoring its SQL")
     args = p.parse_args()
+    global _strip_agent_limit
+    _strip_agent_limit = args.strip_agent_limit
 
     cases = json.loads(pathlib.Path(args.cases).read_text())
     cases = [c for c in cases if c.get("gold_sql") and not c.get("exclude") and not c.get("gold_error")]
@@ -409,12 +447,12 @@ async def main() -> None:
                 if not d:
                     return
                 if d["draft_sql"]:
-                    sc = await score(d["draft_sql"], c["gold_sql"], c["connection_id"])
+                    sc = await score(drop_agent_limit(d["draft_sql"]), c["gold_sql"], c["connection_id"])
                     d.update(draft_correct=sc["correct"], draft_correct_strict=sc["correct_strict"],
                              draft_score_error=sc["score_error"])
                 for rec in results.get(cid, {}).values():
                     if rec.get("final_sql"):
-                        rec.update(await score(rec["final_sql"], c["gold_sql"], c["connection_id"]))
+                        rec.update(await score(drop_agent_limit(rec["final_sql"]), c["gold_sql"], c["connection_id"]))
         await asyncio.gather(*(rescore(c) for c in cases))
         cases = [c for c in cases if c["id"] in drafts]
     else:
