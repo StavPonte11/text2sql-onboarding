@@ -23,7 +23,7 @@ Sanity checks compare settings on the same question and print every violation:
 
 Usage (from agent/, VPN up):
   .venv/bin/python benchmarks/run_eval.py --cases benchmarks/bird_data/aw_cases.json --name aw \
-      --setting unlimited=all --setting limit50=50
+      --setting unlimited=all --setting limit50=50 [--tokens-per-minute 150000] [--mode fast --concurrency 3]
 Cases file: JSON list of {id, question, gold_sql, connection_id, [evidence], [split], [tags...]}.
 """
 
@@ -43,6 +43,7 @@ import warnings
 from typing import Any
 
 import sqlglot
+import tiktoken
 
 warnings.filterwarnings("ignore")
 logging.disable(logging.WARNING)
@@ -124,15 +125,62 @@ from agent.nodes.schema_explorer import schema_explorer_node  # noqa: E402
 from agent.utils.jeen_metadata_client import get_jeen_metadata_client  # noqa: E402
 
 
-class TokenCounter(AsyncCallbackHandler):
-    """Per LLM call: graph node, prompt and output tokens (from the provider's usage report)."""
+# --tokens-per-minute: a question's LLM calls (first SQL + refiner) may use at most this many input + output tokens in
+# any 60 seconds, like the provider of the environment being simulated. A call that would go over is rejected before
+# it is sent, as a provider's rate limit would; the question then counts as failed ("rate limit").
+_tpm_limit: int | None = None
+_encoding = tiktoken.get_encoding("o200k_base")  # gpt-oss's tokenizer family; estimates a prompt before it is sent
 
-    def __init__(self):
+
+CHAT_FORMAT_TOKENS = 74  # the model reports exactly this many more prompt tokens than the messages' text (measured)
+
+
+def estimate_tokens(messages) -> int:
+    text = sum(len(_encoding.encode(str(m.content), disallowed_special=())) for batch in messages for m in batch)
+    return text + CHAT_FORMAT_TOKENS
+
+
+class RateLimited(Exception):
+    pass
+
+
+def window_tokens(events: list[tuple[float, int]], now: float) -> int:
+    return sum(n for t, n in events if now - 60 < t <= now)
+
+
+def peak_per_minute(events: list[tuple[float, int]]) -> int:
+    """The most tokens inside any 60-second window (windows ending at each call)."""
+    return max((window_tokens(events, t) for t, _ in events), default=0)
+
+
+class TokenCounter(AsyncCallbackHandler):
+    """Per LLM call: graph node, prompt and output tokens (from the provider's usage report), start and end time.
+
+    `history` is the question's earlier calls as (end time, tokens), so the per-minute limit covers the whole question.
+    """
+
+    raise_error = True  # so a RateLimited raised here aborts the LLM call
+
+    def __init__(self, history: list[tuple[float, int]] | None = None):
         self.calls: list[dict] = []
+        self.history = history if history is not None else []
+        self.limited = False
         self._node: dict[Any, str] = {}
+        self._start: dict[Any, float] = {}
+        self._est: dict[Any, int] = {}
 
     async def on_chat_model_start(self, serialized, messages, *, run_id, metadata=None, **kw):
-        self._node[run_id] = (metadata or {}).get("langgraph_node") or (kw.get("name")) or "?"
+        node = (metadata or {}).get("langgraph_node") or (kw.get("name")) or "?"
+        now = time.time()
+        est = estimate_tokens(messages)
+        if _tpm_limit:
+            used = window_tokens(self.history, now)
+            if used + est > _tpm_limit:
+                self.limited = True
+                self.calls.append({"node": node, "in": 0, "out": 0, "start": now, "end": now, "rejected": True,
+                                   "estimated_in": est, "used_last_minute": used})
+                raise RateLimited(f"rate limit: {used} tokens in the last minute + ~{est} for this call > {_tpm_limit}")
+        self._node[run_id], self._start[run_id], self._est[run_id] = node, now, est
 
     async def on_llm_end(self, response, *, run_id, **kw):
         usage = {}
@@ -144,8 +192,12 @@ class TokenCounter(AsyncCallbackHandler):
         if not usage and response.llm_output:
             tu = response.llm_output.get("token_usage") or {}
             usage = {"input_tokens": tu.get("prompt_tokens"), "output_tokens": tu.get("completion_tokens")}
-        self.calls.append({"node": self._node.pop(run_id, "?"), "in": usage.get("input_tokens") or 0,
-                           "out": usage.get("output_tokens") or 0})
+        end = time.time()
+        call = {"node": self._node.pop(run_id, "?"), "in": usage.get("input_tokens") or 0,
+                "out": usage.get("output_tokens") or 0, "start": self._start.pop(run_id, end), "end": end,
+                "estimated_in": self._est.pop(run_id, 0)}
+        self.calls.append(call)
+        self.history.append((end, call["in"] + call["out"]))
 
 
 # ── database helpers (through Jeen, with retries for session errors) ─────────
@@ -228,7 +280,8 @@ async def draft(case: dict, base_flags: dict) -> dict:
         state["runtime_flags"] = {**(state.get("runtime_flags") or {}), **base_flags}
         for node in (init_skills_node, extractor_node, schema_explorer_node, query_builder_node):
             # through a Runnable, so the token counter reaches LLM calls the node makes without passing config on
-            out = await RunnableLambda(node, name=node.__name__.removesuffix("_node")).ainvoke(state, cfg)
+            name = node.__name__.removesuffix("_node")
+            out = await RunnableLambda(node, name=name).ainvoke(state, {**cfg, "metadata": {"langgraph_node": name}})
             out.pop("execution_path", None)
             state.update(out)
         result = {"draft_sql": state.get("sql_query") or "", "draft_error": None}
@@ -237,7 +290,12 @@ async def draft(case: dict, base_flags: dict) -> dict:
     keep = ("user_query", "connection_id", "jeen_catalog", "locations_dict", "query_enrichments",
             "location_wkt_instruction", "loaded_skills", "runtime_flags")
     result.update(draft_seconds=round(time.time() - started, 1), draft_tokens=tokens.calls,
+                  draft_peak_tokens_per_minute=peak_per_minute(tokens.history), rate_limited=tokens.limited,
                   state={k: state.get(k) for k in keep})
+    if tokens.limited:  # the question fails: its first SQL already went over the per-minute limit
+        result.update(draft_error=result["draft_error"] or "rate limit", draft_correct=False,
+                      draft_correct_strict=False, draft_score_error="rate limit")
+        return result
     if result["draft_sql"]:
         sc = await score(drop_agent_limit(result["draft_sql"]), case["gold_sql"], case["connection_id"])
         result.update(draft_correct=sc["correct"], draft_correct_strict=sc["correct_strict"],
@@ -247,8 +305,17 @@ async def draft(case: dict, base_flags: dict) -> dict:
     return result
 
 
+def _replayed_draft(d: dict, at: float) -> list[tuple[float, int]]:
+    """The first-SQL calls as (end time, tokens), moved so they end at `at`: the refiner runs right after them."""
+    calls = [c for c in d.get("draft_tokens") or [] if not c.get("rejected") and "end" in c]
+    if not calls:
+        return []
+    shift = at - max(c["end"] for c in calls)
+    return [(c["end"] + shift, c["in"] + c["out"]) for c in calls]
+
+
 async def refine(case: dict, d: dict) -> dict:
-    tokens, rounds = TokenCounter(), []
+    tokens, rounds = TokenCounter(_replayed_draft(d, time.time())), []
     _rounds.set(rounds)
     state = {**d["state"], "sql_query": d["draft_sql"], "refinement_count": 0}
     cfg = {"callbacks": [tokens], "configurable": {"thread_id": f"eval-{uuid.uuid4()}"}}
@@ -260,7 +327,11 @@ async def refine(case: dict, d: dict) -> dict:
                    escalation=(out.get("escalation_reason") or "")[:200], error=None)
     except Exception as e:  # e.g. the LLM's context window overflowed
         rec.update(final_sql="", satisfied=False, escalation="", error=f"{type(e).__name__}: {str(e)[:300]}")
-    rec.update(seconds=round(time.time() - started, 1), rounds=rounds, tokens=tokens.calls)
+    rec.update(seconds=round(time.time() - started, 1), rounds=rounds, tokens=tokens.calls,
+               rate_limited=tokens.limited, peak_tokens_per_minute=peak_per_minute(tokens.history))
+    if tokens.limited:  # failed on the limit, whatever the pipeline did with the error
+        rec.update(correct=False, correct_strict=False, score_error="rate limit", error=rec["error"] or "rate limit")
+        return rec
     if rec["final_sql"]:
         rec.update(await score(drop_agent_limit(rec["final_sql"]), case["gold_sql"], case["connection_id"]))
     else:
@@ -294,7 +365,7 @@ def sanity(cases: list[dict], results: dict, configs: dict) -> list[str]:
                 if r["rows_shown"] != want:
                     issues.append(f"{c['id']} {name} round {i + 1}: total {r['total_rows']} rows, limit {lim}, "
                                   f"shown {r['rows_shown']} (expected {want})")
-            if rec["rounds"] and not _refiner_in(rec):
+            if rec["rounds"] and not _refiner_in(rec) and not rec.get("rate_limited"):
                 issues.append(f"{c['id']} {name}: refiner ran but no token usage was recorded")
         # rounds that ran the same SQL under two settings: where the smaller limit cut rows, its refiner prompt must be
         # smaller (fewer characters and fewer tokens); where it didn't, the Data Sample must be identical in size
@@ -324,6 +395,32 @@ def sanity(cases: list[dict], results: dict, configs: dict) -> list[str]:
 
 def _pct(k: int, n: int) -> str:
     return f"{k}/{n} ({100 * k / n:.1f}%)" if n else "-"
+
+
+def token_rate_report(cases: list[dict], drafts: dict, results: dict, configs: dict, limit: int | None) -> str:
+    """Per setting: questions that failed on the per-minute limit, and each question's peak tokens per minute."""
+    lines = [f"\n\n== token rate per question (input + output, any 60 seconds; limit: {limit or 'none'})",
+             f"{'setting':14}{'failed: limit':>15}{'peak max':>11}{'peak median':>13}{'over 80%':>10}"
+             f"{'largest call':>14}{'calls/question':>16}"]
+    for name in ["draft"] + list(configs):
+        if name == "draft":
+            recs = [drafts[c["id"]] for c in cases]
+            peaks = [r.get("draft_peak_tokens_per_minute", 0) for r in recs]
+            calls = [r.get("draft_tokens") or [] for r in recs]
+        else:
+            recs = [results[c["id"]][name] for c in cases if name in results[c["id"]]]
+            peaks = [r.get("peak_tokens_per_minute", 0) for r in recs if r.get("tokens")]
+            calls = [r.get("tokens") or [] for r in recs]
+        if not recs:
+            continue
+        failed = sum(bool(r.get("rate_limited")) for r in recs)
+        largest = max((c["in"] for cs in calls for c in cs), default=0)
+        near = sum(p > 0.8 * limit for p in peaks) if limit else 0
+        lines.append(f"{('first SQL' if name == 'draft' else name):14}{failed:>15}{max(peaks, default=0):>11}"
+                     f"{int(statistics.median(peaks)) if peaks else 0:>13}{near:>10}{largest:>14}"
+                     f"{statistics.mean(len(cs) for cs in calls):>16.1f}")
+    lines.append("  peak = the question's most tokens in 60 s, first-SQL calls included for the refiner settings")
+    return "\n".join(lines)
 
 
 def report(cases: list[dict], drafts: dict, results: dict, configs: dict) -> str:
@@ -388,13 +485,18 @@ async def main() -> None:
                    help="NAME=ROWS: refiner preview limit for one pass, ROWS a number or 'all' — e.g. limit50=50")
     p.add_argument("--split", help="only questions with this split")
     p.add_argument("--limit", type=int, help="only the first N questions (smoke test)")
-    p.add_argument("--concurrency", type=int, default=4)
+    p.add_argument("--mode", choices=("slow", "fast"), default="slow",
+                   help="slow: one question at a time, like the environment being simulated; fast: --concurrency at once "
+                        "(only where that is allowed). The per-minute limit is per question, so both apply the same rule")
+    p.add_argument("--concurrency", type=int, default=3, help="questions at once in --mode fast")
+    p.add_argument("--tokens-per-minute", type=int,
+                   help="fail a question whose LLM calls (input + output) go over this in any 60 seconds, e.g. 150000")
     p.add_argument("--rescore", action="store_true", help="re-score the saved SQL of this run (no LLM calls) and report")
     p.add_argument("--strip-agent-limit", action="store_true",
                    help=f"remove the agent's own outer LIMIT (>= {STRIP_FROM}) before running and scoring its SQL")
     args = p.parse_args()
-    global _strip_agent_limit
-    _strip_agent_limit = args.strip_agent_limit
+    global _strip_agent_limit, _tpm_limit
+    _strip_agent_limit, _tpm_limit = args.strip_agent_limit, args.tokens_per_minute
 
     cases = json.loads(pathlib.Path(args.cases).read_text())
     cases = [c for c in cases if c.get("gold_sql") and not c.get("exclude") and not c.get("gold_error")]
@@ -411,7 +513,7 @@ async def main() -> None:
     draft_file, res_file = out / "drafts.json", out / "results.json"
     drafts = json.loads(draft_file.read_text()) if draft_file.exists() else {}
     results = collections.defaultdict(dict, json.loads(res_file.read_text()) if res_file.exists() else {})
-    sem, lock = asyncio.Semaphore(args.concurrency), asyncio.Lock()
+    sem, lock = asyncio.Semaphore(args.concurrency if args.mode == "fast" else 1), asyncio.Lock()
     done = [0]
 
     async def save():
@@ -428,7 +530,7 @@ async def main() -> None:
     async def one(c, name):
         async with sem:
             cid = c["id"]
-            if name not in results[cid] and drafts[cid]["draft_sql"]:
+            if name not in results[cid] and drafts[cid]["draft_sql"] and not drafts[cid].get("rate_limited"):
                 results[cid][name] = await refine(c, drafts[cid])
                 await save()
             done[0] += 1
@@ -446,12 +548,12 @@ async def main() -> None:
                 d = drafts.get(cid)
                 if not d:
                     return
-                if d["draft_sql"]:
+                if d["draft_sql"] and not d.get("rate_limited"):
                     sc = await score(drop_agent_limit(d["draft_sql"]), c["gold_sql"], c["connection_id"])
                     d.update(draft_correct=sc["correct"], draft_correct_strict=sc["correct_strict"],
                              draft_score_error=sc["score_error"])
                 for rec in results.get(cid, {}).values():
-                    if rec.get("final_sql"):
+                    if rec.get("final_sql") and not rec.get("rate_limited"):
                         rec.update(await score(drop_agent_limit(rec["final_sql"]), c["gold_sql"], c["connection_id"]))
         await asyncio.gather(*(rescore(c) for c in cases))
         cases = [c for c in cases if c["id"] in drafts]
@@ -464,10 +566,11 @@ async def main() -> None:
     for c in cases:  # questions whose draft failed count as wrong for every setting
         for name in configs:
             results[c["id"]].setdefault(name, {"final_sql": "", "correct": False, "seconds": 0, "rounds": [],
-                                               "tokens": [], "error": drafts[c["id"]]["draft_error"], "satisfied": False})
+                                               "tokens": [], "error": drafts[c["id"]]["draft_error"], "satisfied": False,
+                                               "rate_limited": bool(drafts[c["id"]].get("rate_limited"))})
     await save()
 
-    text = report(cases, drafts, results, configs)
+    text = report(cases, drafts, results, configs) + token_rate_report(cases, drafts, results, configs, _tpm_limit)
     issues = sanity(cases, results, configs)
     text += f"\n\nsanity checks: {'all passed' if not issues else f'{len(issues)} problem(s)'}"
     text += "".join(f"\n  ✘ {i}" for i in issues[:50])
