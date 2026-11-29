@@ -36,6 +36,7 @@ import datetime
 import json
 import logging
 import pathlib
+import re
 import statistics
 import time
 import uuid
@@ -111,6 +112,7 @@ async def _measured_agent_node(state, config=None):
         data = state.get("current_result_data")
         rounds.append({"total_rows": state.get("current_result_row_count"), "rows_shown": _rows_shown(data),
                        "data_chars": len(data or ""), "error": bool(state.get("trino_error")),
+                       "error_text": (state.get("trino_error") or "")[:300],
                        "sql": state.get("sql_query") or ""})
     return await _original_agent_node(state, config)
 
@@ -260,6 +262,49 @@ async def score(pred: str, gold: str, cid: int) -> dict:
     rows = lambda res: {tuple(_norm(r.get(c)) for c in res["columns"]) for r in res["rows"]}
     same = len(a["columns"]) == len(b["columns"]) and rows(a) == rows(b)
     return {**out, "correct": same, "score_error": None if same else err}
+
+
+# ── infrastructure errors ─────────────────────────────────────────────────────
+# A database, Jeen or LLM-endpoint failure is not the model's mistake: such questions are marked infra_error, left out
+# of the accuracy, and retried by the next run of the same command. SQL errors (wrong column, syntax) still count.
+INFRA_PATTERNS = ("remaining connection slots", "too many connections", "mcp session", "could not open",
+                  "connection refused", "connection reset", "server closed the connection", "timed out", "timeout",
+                  "apiconnectionerror", "apitimeouterror", "connection error", "service unavailable", "bad gateway")
+HTTP_GATEWAY = re.compile(r"\b50[234]\b")
+MODEL_FAULTS = ("statement timeout",)  # Postgres cancelled the model's own slow query: that one counts
+
+
+def infra_reason(*texts) -> str | None:
+    for t in texts:
+        low = (t or "").lower()
+        if any(m in low for m in MODEL_FAULTS):
+            continue
+        if any(p in low for p in INFRA_PATTERNS) or HTTP_GATEWAY.search(low):
+            return (t or "")[:200]
+    return None
+
+
+async def preflight(connection_ids) -> list[str]:
+    """One SELECT 1 per connection; returns the failures (empty = every database answers)."""
+    problems = []
+    for cid in sorted(set(connection_ids)):
+        try:
+            await _jeen("SELECT 1 AS ok", cid, 1)
+        except Exception as e:
+            problems.append(f"connection {cid}: {str(e).split('failed: ', 1)[-1][:200]}")
+    return problems
+
+
+def mark_infra_draft(d: dict) -> None:
+    reason = infra_reason(d.get("draft_error"), d.get("draft_score_error"))
+    if reason:
+        d["infra_error"] = reason
+
+
+def mark_infra(rec: dict) -> None:
+    reason = infra_reason(rec.get("error"), rec.get("score_error"), *(r.get("error_text") for r in rec.get("rounds") or []))
+    if reason:  # takes precedence over a rate-limit failure caused by retrying a broken database
+        rec["infra_error"] = reason
 
 
 # ── stages ────────────────────────────────────────────────────────────────────
@@ -516,6 +561,17 @@ async def main() -> None:
     draft_file, res_file = out / "drafts.json", out / "results.json"
     drafts = json.loads(draft_file.read_text()) if draft_file.exists() else {}
     results = collections.defaultdict(dict, json.loads(res_file.read_text()) if res_file.exists() else {})
+    if not args.rescore:  # questions that hit an infrastructure error last time are run again
+        retry = {cid for cid, d in drafts.items() if d.get("infra_error")}
+        for cid in retry:
+            drafts.pop(cid)
+            results.pop(cid, None)
+        for cid in list(results):
+            for name in [n for n, r in results[cid].items() if r.get("infra_error")]:
+                results[cid].pop(name)
+                retry.add(cid)
+        if retry:
+            print(f"retrying {len(retry)} question(s) that hit an infrastructure error last time", flush=True)
     sem, lock = asyncio.Semaphore(args.concurrency if args.mode == "fast" else 1), asyncio.Lock()
     done = [0]
 
@@ -531,9 +587,12 @@ async def main() -> None:
             fresh = cid not in drafts
             if fresh:
                 drafts[cid] = await draft(c, base)
+                mark_infra_draft(drafts[cid])
                 await save()
-            if name not in results[cid] and drafts[cid]["draft_sql"] and not drafts[cid].get("rate_limited"):
-                results[cid][name] = await refine(c, drafts[cid], replay=not fresh)
+            d = drafts[cid]
+            if name not in results[cid] and d["draft_sql"] and not d.get("rate_limited") and not d.get("infra_error"):
+                results[cid][name] = await refine(c, d, replay=not fresh)
+                mark_infra(results[cid][name])
                 await save()
             done[0] += 1
             r = results[cid].get(name)
@@ -543,6 +602,11 @@ async def main() -> None:
                       flush=True)
 
     started = time.time()
+    if not args.rescore:
+        problems = await preflight(c["connection_id"] for c in cases)
+        if problems:
+            print("not starting: the database isn't reachable\n  " + "\n  ".join(problems), flush=True)
+            raise SystemExit(2)
     if args.rescore:
         async def rescore(c):
             async with sem:
@@ -571,7 +635,13 @@ async def main() -> None:
                                                "rate_limited": bool(drafts[c["id"]].get("rate_limited"))})
     await save()
 
+    infra = {c["id"] for c in cases if drafts.get(c["id"], {}).get("infra_error")
+             or any(r.get("infra_error") for r in results[c["id"]].values())}
+    all_cases, cases = cases, [c for c in cases if c["id"] not in infra]
     text = report(cases, drafts, results, configs) + token_rate_report(cases, drafts, results, configs, _tpm_limit)
+    if infra:
+        text += (f"\n\ninfrastructure errors: {len(infra)} of {len(all_cases)} questions left out of every number above "
+                 f"(re-run the same command to retry them): {sorted(infra)[:20]}")
     issues = sanity(cases, results, configs)
     text += f"\n\nsanity checks: {'all passed' if not issues else f'{len(issues)} problem(s)'}"
     text += "".join(f"\n  ✘ {i}" for i in issues[:50])
