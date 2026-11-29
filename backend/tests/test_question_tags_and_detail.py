@@ -1150,3 +1150,44 @@ async def test_without_the_prompt_lab_endpoint_the_main_one_is_used():
     assert session.urls[0].endswith("/prompt-lab") and session.urls[1] is None
     assert [p["prompt_test_id"] for p in pairs] == [5]
     assert [name for name, _ in calls] == ["list_prompt_tests"]
+
+
+def _loop_running() -> bool:
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def test_launching_a_run_syncs_langfuse_off_the_event_loop(client):
+    """The sync takes minutes for hundreds of questions; on the event loop it
+    froze every other request until it finished."""
+    on_loop = []
+    with (
+        patch(
+            f"{ORCH}.fetch_jeen_sql_pairs_with_tags",
+            AsyncMock(return_value=_pairs([], [])),
+        ),
+        patch(f"{ORCH}.fetch_jeen_sql_pairs", AsyncMock(return_value=_pairs([], []))),
+        patch(f"{ORCH}.langfuse_client") as langfuse,
+        patch(f"{ORCH}._run_dataset_pipeline"),
+    ):
+        langfuse.enabled = True
+        langfuse.sync_dataset.side_effect = lambda *_: on_loop.append(_loop_running())
+        connection = client.post(
+            "/api/evaluations/run-connection",
+            params={"connection_id": next(_next_connection)},
+        )
+        dataset = client.post(
+            "/api/evaluations/run-dataset",
+            params={
+                "dataset_name": "text2sql_production",
+                "connection_id": next(_next_connection),
+            },
+        )
+    assert (connection.status_code, dataset.status_code) == (202, 202)
+    # the connection run, then the production dataset run
+    assert on_loop == [False, False]

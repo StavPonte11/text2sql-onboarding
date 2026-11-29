@@ -10,6 +10,7 @@ New endpoints:
   System:      GET /evaluations/system-health
 """
 
+import asyncio
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -666,7 +667,13 @@ async def trigger_dataset_run(
 
     if all_questions_payload and langfuse_client.enabled:
         try:
-            langfuse_client.sync_dataset(actual_dataset_to_run, all_questions_payload)
+            # In a thread: syncing many questions takes minutes (Langfuse limits
+            # its API), and run on the event loop it froze the whole backend
+            await asyncio.to_thread(
+                langfuse_client.sync_dataset,
+                actual_dataset_to_run,
+                all_questions_payload,
+            )
         except Exception as e:
             logger.warning(f"[Eval] Dataset sync failed: {e}")
 
@@ -866,7 +873,8 @@ async def trigger_connection_run(
             for q in questions
         ]
         try:
-            langfuse_client.sync_dataset(ds_name, payload)
+            # In a thread, not on the event loop: see trigger_dataset_run
+            await asyncio.to_thread(langfuse_client.sync_dataset, ds_name, payload)
         except Exception as e:
             logger.warning(
                 f"[Eval] Connection dataset sync failed for '{ds_name}': {e}"
