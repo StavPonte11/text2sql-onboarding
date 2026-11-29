@@ -314,8 +314,11 @@ def _replayed_draft(d: dict, at: float) -> list[tuple[float, int]]:
     return [(c["end"] + shift, c["in"] + c["out"]) for c in calls]
 
 
-async def refine(case: dict, d: dict) -> dict:
-    tokens, rounds = TokenCounter(_replayed_draft(d, time.time())), []
+async def refine(case: dict, d: dict, replay: bool = True) -> dict:
+    """`replay`: the first SQL was written earlier (reused by a later setting), so its calls are moved to just before
+    the refiner for the per-minute limit; otherwise they keep the times they really happened."""
+    real = [(c["end"], c["in"] + c["out"]) for c in d.get("draft_tokens") or [] if not c.get("rejected") and "end" in c]
+    tokens, rounds = TokenCounter(_replayed_draft(d, time.time()) if replay else real), []
     _rounds.set(rounds)
     state = {**d["state"], "sql_query": d["draft_sql"], "refinement_count": 0}
     cfg = {"callbacks": [tokens], "configurable": {"thread_id": f"eval-{uuid.uuid4()}"}}
@@ -521,17 +524,16 @@ async def main() -> None:
             draft_file.write_text(json.dumps(drafts, default=str))
             res_file.write_text(json.dumps(results, default=str))
 
-    async def first_sql(c):
-        async with sem:
-            if c["id"] not in drafts:
-                drafts[c["id"]] = await draft(c, base)
-                await save()
-
     async def one(c, name):
+        """One question end to end: its first SQL (unless an earlier setting of this run wrote it), then the refiner."""
         async with sem:
             cid = c["id"]
+            fresh = cid not in drafts
+            if fresh:
+                drafts[cid] = await draft(c, base)
+                await save()
             if name not in results[cid] and drafts[cid]["draft_sql"] and not drafts[cid].get("rate_limited"):
-                results[cid][name] = await refine(c, drafts[cid])
+                results[cid][name] = await refine(c, drafts[cid], replay=not fresh)
                 await save()
             done[0] += 1
             r = results[cid].get(name)
@@ -558,7 +560,6 @@ async def main() -> None:
         await asyncio.gather(*(rescore(c) for c in cases))
         cases = [c for c in cases if c["id"] in drafts]
     else:
-        await asyncio.gather(*(first_sql(c) for c in cases))
         for name, rows in configs.items():  # one setting at a time: the limit is a module constant
             refiner.REFINER_PREVIEW_ROWS = rows
             done[0] = 0
