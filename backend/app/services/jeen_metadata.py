@@ -12,9 +12,12 @@ logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
-async def get_jeen_mcp_session():
-    """Context manager for an MCP ClientSession connecting to the Jeen metadata server."""
-    url = settings.JEEN_METADATA_MCP_URL
+async def get_jeen_mcp_session(url: str | None = None):
+    """
+    Context manager for an MCP ClientSession connecting to the Jeen metadata
+    server (JEEN_METADATA_MCP_URL, or `url`).
+    """
+    url = url or settings.JEEN_METADATA_MCP_URL
     headers = (
         {"Authorization": f"Bearer {settings.JEEN_METADATA_MCP_KEY}"}
         if settings.JEEN_METADATA_MCP_KEY
@@ -68,6 +71,46 @@ async def _list_prompt_tests(
 PROMPT_TESTS_TOOL = "list_prompt_tests"
 
 
+def jeen_prompt_lab_url() -> str:
+    """Where Jeen serves the Prompt tab's tests (keys with "Prompt lab" only)."""
+    return settings.JEEN_PROMPT_LAB_MCP_URL or (
+        settings.JEEN_METADATA_MCP_URL.rstrip("/") + "/prompt-lab"
+    )
+
+
+async def _has_prompt_tests(session: ClientSession) -> bool:
+    return PROMPT_TESTS_TOOL in {t.name for t in (await session.list_tools()).tools}
+
+
+async def _prompt_tests(
+    session: ClientSession, connection_id: int
+) -> tuple[list[dict[str, Any]], str]:
+    """The connection's own Prompt-tab tests, else the general set; and which."""
+    tests, language = await _list_prompt_tests(
+        session, {"scope": "override", "connection_id": connection_id}
+    )
+    if tests:
+        return tests, "override"
+    tests, _ = await _list_prompt_tests(
+        session, {"scope": "default", "language": language or "sql"}
+    )
+    return tests, "default"
+
+
+def _as_golden_questions(
+    tests: list[dict[str, Any]], scope: str
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "question": test.get("question"),
+            "query": test.get("reference_query"),
+            "prompt_test_id": test.get("id"),
+            "prompt_test_scope": scope,
+        }
+        for test in tests
+    ]
+
+
 async def _knowledge_pairs(
     session: ClientSession, connection_id: int
 ) -> list[dict[str, Any]]:
@@ -90,43 +133,48 @@ async def fetch_jeen_sql_pairs(connection_id: int) -> list[dict[str, Any]]:
     the general ("default") set every connection shares, in the connection's
     query language.
 
-    Not the knowledge pairs (get_sql_pairs) while Jeen has the Prompt tab's
-    tests: those are the few-shot examples the agent itself is given. A Jeen
-    without list_prompt_tests gets them, as before the Prompt tab existed.
+    Jeen serves the tests on its prompt-lab endpoint, to keys with "Prompt
+    lab" turned on; an older Jeen served them on the main endpoint. Not the
+    knowledge pairs (get_sql_pairs) while Jeen has the tests: those are the
+    few-shot examples the agent itself is given. A Jeen with no tests on
+    either endpoint for this key gets them, as before the Prompt tab existed.
     """
+    lab_url = jeen_prompt_lab_url()
+    opened = False
     try:
-        async with get_jeen_mcp_session() as session:
-            tools = {tool.name for tool in (await session.list_tools()).tools}
-            if PROMPT_TESTS_TOOL not in tools:
-                logger.warning(
-                    f"[JeenMetadata] Jeen has no {PROMPT_TESTS_TOOL}: connection "
-                    f"{connection_id}'s golden questions are its knowledge pairs"
-                )
-                return await _knowledge_pairs(session, connection_id)
-            scope = "override"
-            tests, language = await _list_prompt_tests(
-                session, {"scope": scope, "connection_id": connection_id}
-            )
-            if not tests:
-                scope = "default"
-                tests, _ = await _list_prompt_tests(
-                    session, {"scope": scope, "language": language or "sql"}
+        async with get_jeen_mcp_session(lab_url) as session:
+            opened = True
+            if await _has_prompt_tests(session):
+                return _as_golden_questions(
+                    *await _prompt_tests(session, connection_id)
                 )
     except Exception as e:
+        if opened:
+            logger.error(
+                f"[JeenMetadata] Failed to fetch prompt tests for connection {connection_id}: {e}",
+                exc_info=True,
+            )
+            raise
+        # No prompt-lab endpoint, or this key may not use it (no "Prompt lab")
+        logger.warning(f"[JeenMetadata] Jeen prompt-lab endpoint {lab_url}: {e}")
+    try:
+        async with get_jeen_mcp_session() as session:
+            if await _has_prompt_tests(session):
+                return _as_golden_questions(
+                    *await _prompt_tests(session, connection_id)
+                )
+            logger.warning(
+                f"[JeenMetadata] Jeen has no {PROMPT_TESTS_TOOL} for this key (turn "
+                f'on "Prompt lab" for it in Jeen): connection {connection_id}\'s '
+                "golden questions are its knowledge pairs"
+            )
+            return await _knowledge_pairs(session, connection_id)
+    except Exception as e:
         logger.error(
-            f"[JeenMetadata] Failed to fetch prompt tests for connection {connection_id}: {e}",
+            f"[JeenMetadata] Failed to fetch golden questions for connection {connection_id}: {e}",
             exc_info=True,
         )
         raise
-    return [
-        {
-            "question": test.get("question"),
-            "query": test.get("reference_query"),
-            "prompt_test_id": test.get("id"),
-            "prompt_test_scope": scope,
-        }
-        for test in tests
-    ]
 
 
 async def fetch_jeen_knowledge_questions(
