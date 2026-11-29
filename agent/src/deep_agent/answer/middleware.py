@@ -168,6 +168,19 @@ def _failed_text(issues: list[dict[str, str]]) -> str:
 
 _REVIEWED = ("pass", "fail", "needs_check")  # verdicts of a completed review
 
+# Tool messages for the other calls in a message that also called submit_answer (never run).
+SKIPPED_WITH_SUBMIT = ("Not run: it was sent in the same message as submit_answer, which must be called on its own. "
+                       "Call it again if you still need it, and call submit_answer only after you have its result.")
+SKIPPED_ANSWERED = "Not run: your answer was submitted in the same message."
+
+
+def _other_calls(messages: list, submission: ToolMessage) -> list[dict[str, Any]]:
+    """The other tool calls of the model message that holds this submit_answer call."""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage) and any(c["id"] == submission.tool_call_id for c in message.tool_calls):
+            return [c for c in message.tool_calls if c["name"] != submission.name]
+    return []
+
 
 class SubmitApprovalMiddleware(AgentMiddleware):
     """Accept submit_answer only when the SQL has both approvals — recorded before the submit.
@@ -182,6 +195,11 @@ class SubmitApprovalMiddleware(AgentMiddleware):
 
     It only looks the records up; the judging happened before (the execution, the reviewer). A refused
     submission's tool message says why and the model is sent back.
+
+    submit_answer must come alone. LangChain takes it inside the model step, so other tool calls in the same
+    message would otherwise be dropped unanswered. They are never run, and each gets a tool message saying so:
+    with an accepted answer the run ends (an extra query or review would be wasted); with a refused (or invalid)
+    one the model is sent back and can call them again.
     """
 
     def __init__(self, require_review: bool, max_rounds: int | None = None) -> None:
@@ -197,9 +215,27 @@ class SubmitApprovalMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["model"])
     def after_model(self, state, runtime) -> dict[str, Any] | None:
-        submission = last_submission(state.get("messages") or [])
+        messages = state.get("messages") or []
+        submission = last_submission(messages)
+        if submission is None:
+            return None
+        decision = self._decide(state, submission)
+        others = _other_calls(messages, submission)
+        if not others:
+            return decision
+        accepted = (submission.text == ANSWER_RECEIVED and state.get("structured_response") is not None
+                    and not (decision or {}).get("jump_to"))
+        note = SKIPPED_ANSWERED if accepted else SKIPPED_WITH_SUBMIT
+        skipped = [ToolMessage(content=note, tool_call_id=c["id"], name=c["name"]) for c in others]
+        merged = {**(decision or {}), "messages": [*((decision or {}).get("messages") or []), *skipped]}
+        if not accepted:
+            merged["jump_to"] = "model"
+        return merged
+
+    def _decide(self, state, submission: ToolMessage) -> dict[str, Any] | None:
+        """The approval checks for the submission: None = accepted (or not ours to judge), else the state update."""
         answer = state.get("structured_response")
-        if submission is None or submission.text != ANSWER_RECEIVED or answer is None:
+        if submission.text != ANSWER_RECEIVED or answer is None:
             return None
         if getattr(answer, "needs_clarification", None) or not answer.sql:
             return None

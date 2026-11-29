@@ -17,7 +17,13 @@ from langchain_core.messages import AIMessage
 from agent.utils import query_result
 
 from deep_agent.agent import create_deep_agent
-from deep_agent.answer.middleware import NOT_REVIEWED, NOT_RUN, NOT_RUN_LIMIT
+from deep_agent.answer.middleware import (
+    NOT_REVIEWED,
+    NOT_RUN,
+    NOT_RUN_LIMIT,
+    SKIPPED_ANSWERED,
+    SKIPPED_WITH_SUBMIT,
+)
 from deep_agent.answer.render import render_markdown
 from deep_agent.answer.schema import ANSWER_RECEIVED, answer_schema
 from deep_agent.answer.verification import normalize_sql, validation_summary
@@ -633,3 +639,60 @@ async def test_a_limit_that_cut_rows_needs_the_sql_run_as_submitted(scripted_mod
     assert _submit_results(state) == [NOT_RUN_LIMIT, ANSWER_RECEIVED]
     final = state["final_result"]
     assert final["status"] == "matched" and final["result"]["total_rows"] == 40
+
+
+# ── submit_answer must come alone ────────────────────────────────────────────
+
+def _together(*calls):
+    """One model message with several tool calls."""
+    return AIMessage("", tool_calls=[c.tool_calls[0] for c in calls])
+
+
+def _unanswered(state):
+    answered = {m.tool_call_id for m in state["messages"] if m.type == "tool"}
+    return [c["id"] for m in state["messages"] if m.type == "ai" for c in m.tool_calls if c["id"] not in answered]
+
+
+@pytest.mark.asyncio
+async def test_execute_sent_with_submit_is_not_dropped(scripted_model):
+    """The SQL hasn't run: the submit is refused, the execute is answered 'not run' (not silently dropped), and
+    the agent runs it on its own, has it reviewed and submits."""
+    main = scripted_model(_together(_execute(), _submit()), _execute(call_id="e2"), _review(),
+                          _submit(call_id="s2"))
+    calls = []
+
+    def trino(*args, **kwargs):
+        calls.append(args[0])
+        return _trino()
+
+    agent = create_deep_agent(model=main, semantic_validation="always", validator_model=scripted_model(_verdict("pass")))
+    with patch.object(query_result, "execute_query_counted", side_effect=trino):
+        state = await agent.ainvoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "solo1"}})
+    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    skipped = [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"]
+    assert skipped == [SKIPPED_WITH_SUBMIT]
+    assert len(calls) == 1                                   # only the execute that came on its own ran
+    assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
+
+
+@pytest.mark.asyncio
+async def test_review_sent_with_submit_is_not_run_and_the_submit_is_refused(scripted_model):
+    reviewer = scripted_model(_verdict("pass"))
+    main = scripted_model(_execute(), _together(_review(), _submit()), _review(call_id="r2"), _submit(call_id="s2"))
+    state = await _run(main, reviewer)
+    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 1                           # the review sent with the submit never ran
+    assert state["final_result"]["semantic_validation"]["verdict"] == "passed" and _unanswered(state) == []
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_submit_ends_the_run_without_running_the_other_calls(scripted_model):
+    """Already run and approved: the answer is accepted and the extra review is skipped (no wasted reviewer run)."""
+    reviewer = scripted_model(_verdict("pass"))
+    main = scripted_model(_execute(), _review(), _together(_review(call_id="r2"), _submit()))
+    state = await _run(main, reviewer)
+    assert _submit_results(state) == [ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 1
+    skipped = [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "r2"]
+    assert skipped == [SKIPPED_ANSWERED]
+    assert state["final_result"]["status"] == "matched" and _unanswered(state) == []

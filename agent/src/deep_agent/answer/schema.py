@@ -14,7 +14,8 @@ from deep_agent.run_mode import validation_for
 TOOL_NAME = "submit_answer"
 # Content of the tool message for an accepted submission (anything else there is an error or a review's feedback).
 ANSWER_RECEIVED = "Answer received."
-_SUBMIT_DOC = "Submit your final answer. Call this exactly once, when you are done — it ends your work."
+_SUBMIT_DOC = ("Submit your final answer. Call this exactly once, when you are done — it ends your work. Call it on "
+               "its own, not together with other tools in the same message.")
 
 
 class _AnswerFields(BaseModel):
