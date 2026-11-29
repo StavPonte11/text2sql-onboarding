@@ -2,7 +2,8 @@ import datetime
 
 
 def json_serial(obj):
-    """JSON serializer for objects not serializable by default (e.g. datetime/date)."""
-    if isinstance(obj, (datetime.datetime, datetime.date)):
+    """JSON serializer for values json can't write: dates as ISO strings, anything else from Trino
+    (Decimal, time, bytes, ...) as its string form, so a result row never breaks serialization."""
+    if isinstance(obj, (datetime.datetime, datetime.date, datetime.time)):
         return obj.isoformat()
-    raise TypeError("Type %s not serializable" % type(obj))
+    return str(obj)

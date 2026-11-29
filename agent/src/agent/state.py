@@ -29,8 +29,10 @@ class AgentState(TypedDict):
     connection_id: int
     last_error: str | None
     esca_write_failed: bool | None
-    inline_result_rows: list[list[Any]] | None
+    inline_result_rows: list[list[Any]] | None      # the latest result's first RESULT_MAX_ROWS rows
     inline_result_columns: list[str] | None
+    final_result: dict[str, Any] | None            # the latest result for the user (agent.utils.query_result.result_view)
+    executed_sql: str | None                       # the SQL final_result belongs to (None after a failed run)
     attempt_history: list[dict[str, Any]] | None
     schema_explorer_retry_count: int | None
     refiner_reasoning: str | None
@@ -50,8 +52,8 @@ class AgentState(TypedDict):
     location_wkt_instruction: str | None
     locations_analysis: str | None
     is_satisfied: bool | None
-    current_result_row_count: int | None
-    current_result_data: str | None
+    current_result_row_count: str | None  # the latest result's total row count, as text ("6,000" / "more than 100,000")
+    current_result_data: str | None       # what the refiner sees: a count note + up to CONTEXT_MAX_ROWS rows
     # ── Ambiguity Detection (detect_ambiguity node) ───────────────────────────
     # Raw parsed JSON output from the detect_ambiguity LLM call.
     ambiguity_result: Optional[dict] | None

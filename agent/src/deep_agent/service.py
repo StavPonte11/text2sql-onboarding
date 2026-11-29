@@ -51,7 +51,7 @@ _agent_lock: asyncio.Lock | None = None
 _checkpointer = None
 _pg_pool = None
 
-UNANSWERED = {"no_answer", "rejected", "re_execution_failed", "not_executed"}
+UNANSWERED = {"no_answer", "not_executed"}
 
 
 async def build_checkpointer():
@@ -195,6 +195,7 @@ def to_response(thread_id: str, final_result: dict[str, Any], trace_id: str | No
         "raw_data_ref": None,
         "sql_query": final_result.get("sql"),
         "sql_explanation": answer.get("explanation_he"),
+        "result": final_result.get("result"),  # up to RESULT_MAX_ROWS rows + total_rows (agent.utils.query_result)
         "is_unanswerable": status in UNANSWERED,
     }
 

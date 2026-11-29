@@ -1,9 +1,9 @@
 """
 SQL guardrails for LLM-generated Trino SQL.
 
-Parses with sqlglot, allows only a single read statement, enforces a row cap at the
-AST level, and builds identifiers safely. Ported from Utils-Server
-(app/services/trino/guard.py) so both agents share one implementation.
+Parses with sqlglot, allows only a single read statement, and builds identifiers safely. It never
+rewrites the SQL: row limits are applied when the rows are read (agent.utils.query_result).
+Ported from Utils-Server (app/services/trino/guard.py) so both agents share one implementation.
 """
 
 import re
@@ -27,21 +27,8 @@ class GuardError(ValueError):
 
 @dataclass(frozen=True)
 class GuardedSQL:
-    sql: str                    # rewritten SQL to execute
-    row_cap: int | None         # rows to keep (fetch row_cap + 1 to detect truncation); None for SHOW/DESCRIBE
-    requested_limit: int | None  # LIMIT the SQL asked for, if any
-    is_query: bool              # SELECT-like (row cap applied) vs SHOW/DESCRIBE
-
-
-def effective_cap(requested: int | None, ceiling: int | None) -> int | None:
-    """Rows to return: the caller's request, bounded by the configured ceiling when one is set.
-
-    None means unlimited — no ceiling configured and nothing requested.
-    """
-    if requested is None:
-        return ceiling
-    requested = max(1, int(requested))
-    return min(requested, ceiling) if ceiling is not None else requested
+    sql: str        # the SQL to execute: the caller's, exactly as written (minus a trailing ';')
+    is_query: bool  # SELECT-like vs SHOW/DESCRIBE
 
 
 def _reject_pass_through(tree: exp.Expression) -> None:
@@ -59,23 +46,6 @@ def _reject_writes(tree: exp.Expression) -> None:
     for node in tree.walk():
         if isinstance(node, (exp.Insert, exp.Update, exp.Delete, exp.Merge, exp.Create, exp.Drop, exp.Alter)):
             raise GuardError(f"{type(node).__name__.upper()} is not allowed: read-only access")
-
-
-def _limit_value(tree: exp.Expression) -> int | None:
-    """Row count of the outer LIMIT n or FETCH FIRST n ROWS (sqlglot stores both under 'limit')."""
-    lim = tree.args.get("limit")
-    if isinstance(lim, exp.Limit):
-        count = lim.expression
-    elif isinstance(lim, exp.Fetch):
-        options = lim.args.get("limit_options")
-        if options is not None and options.args.get("percent"):
-            return None
-        count = lim.args.get("count")
-    else:
-        return None
-    if isinstance(count, exp.Literal) and not count.is_string:
-        return int(count.this)
-    return None
 
 
 def parse_read_statement(sql: str) -> exp.Expression | None:
@@ -108,30 +78,13 @@ def parse_read_statement(sql: str) -> exp.Expression | None:
     return tree
 
 
-def prepare(sql: str, row_cap: int | None) -> GuardedSQL:
-    """Validate `sql`; when row_cap is set, enforce an outer LIMIT of row_cap + 1 (the extra row flags truncation).
+def prepare(sql: str) -> GuardedSQL:
+    """Validate `sql` as one read-only statement; it runs exactly as written (no LIMIT is added).
 
-    With row_cap=None the statement is only validated and runs exactly as written.
+    How many rows anyone sees is decided when the rows are read (agent.utils.query_result), not in the SQL.
     """
     tree = parse_read_statement(sql)
-    original = sql.strip().rstrip(";").strip()
-    if tree is None:
-        return GuardedSQL(original, None, None, False)
-
-    asked = _limit_value(tree)
-    if row_cap is None:
-        return GuardedSQL(original, None, asked, True)
-
-    fetch = row_cap + 1
-    if asked is not None and asked <= fetch:
-        # Already within the cap: run it exactly as written (keeps FETCH ... WITH TIES semantics).
-        return GuardedSQL(original, row_cap, asked, True)
-    if isinstance(tree, (exp.Select, exp.SetOperation)):
-        # Set the outer LIMIT in place. Wrapping in a subquery would let Trino drop the ORDER BY.
-        tree = tree.limit(fetch, copy=True)
-    else:
-        tree = exp.select("*").from_(tree.subquery("_q")).limit(fetch)
-    return GuardedSQL(tree.sql(dialect=_DIALECT), row_cap, asked, True)
+    return GuardedSQL(sql.strip().rstrip(";").strip(), tree is not None)
 
 
 def parse_table_name(table_name: str) -> exp.Table:
@@ -165,12 +118,14 @@ def quoted_column(column_name: str) -> exp.Column:
     return exp.column(exp.to_identifier(name, quoted=True))
 
 
-def sample_rows_sql(table_name: str, row_cap: int) -> str:
+def sample_rows_sql(table_name: str, rows: int) -> str:
+    """A peek at a table's first rows (the table's size isn't counted: that would scan it)."""
     table = parse_table_name(table_name)
-    return exp.select("*").from_(table).limit(row_cap + 1).sql(dialect=_DIALECT)
+    return exp.select("*").from_(table).limit(rows).sql(dialect=_DIALECT)
 
 
-def distinct_values_sql(table_name: str, column_name: str, row_cap: int) -> str:
+def distinct_values_sql(table_name: str, column_name: str) -> str:
+    """All distinct values of a column (the caller keeps the first ones and counts the rest)."""
     table = parse_table_name(table_name)
     column = quoted_column(column_name)
-    return exp.select(column).distinct().from_(table).limit(row_cap + 1).sql(dialect=_DIALECT)
+    return exp.select(column).distinct().from_(table).sql(dialect=_DIALECT)

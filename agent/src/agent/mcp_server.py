@@ -50,6 +50,26 @@ async def list_models() -> str:
     return json.dumps({"models": models, "default": settings.LLM_MODEL})
 
 
+def completed_response(thread_id: str, result: dict, sql_query: str | None, trace_id: str | None,
+                       is_unanswerable: bool) -> str:
+    """The structured agent's answer as JSON, with its result (up to RESULT_MAX_ROWS rows + total_rows)."""
+    return json.dumps(
+        {
+            "thread_id": thread_id,
+            "status": "completed",
+            "summary": result.get("summary", ""),
+            "raw_data_ref": result.get("raw_data_ref"),
+            "sql_query": sql_query,
+            "sql_explanation": result.get("sql_explanation"),
+            "result": result.get("final_result"),
+            "trace_id": trace_id,
+            "execution_path": result.get("execution_path", []),
+            "is_unanswerable": is_unanswerable,
+        },
+        default=str,  # result rows hold Trino values (date, datetime, Decimal)
+    )
+
+
 @mcp.tool()
 @observe()
 @_with_selected_model
@@ -240,19 +260,8 @@ async def chat_with_agent(
     if final_state.values.get("ambiguity_type") == "unanswerable" or final_state.values.get("failure_reason"):
         is_unans = True
 
-    return json.dumps(
-        {
-            "thread_id": thread_id,
-            "status": "completed",
-            "summary": result.get("summary", ""),
-            "raw_data_ref": result.get("raw_data_ref"),
-            "sql_query": resolve_wkt_polygons(result.get("sql_query"), locations),
-            "sql_explanation": result.get("sql_explanation"),
-            "trace_id": trace_id,
-            "execution_path": result.get("execution_path", []),
-            "is_unanswerable": is_unans,
-        }
-    )
+    return completed_response(thread_id, result, resolve_wkt_polygons(result.get("sql_query"), locations), trace_id,
+                              is_unans)
 
 @mcp.tool()
 @observe()

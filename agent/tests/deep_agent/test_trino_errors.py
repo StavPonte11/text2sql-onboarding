@@ -7,6 +7,8 @@ import pytest
 import trino.exceptions
 from core.trino import TrinoExecutionResult
 
+from agent.utils import query_result
+
 from deep_agent import tools
 from deep_agent.tools import sql as sql_tools
 from deep_agent.tools import trino_errors
@@ -62,7 +64,7 @@ def test_execute_tool_returns_trinos_error():
         success=False, error_message="line 1:8: Function 'st_geomfromtext' not registered",
         error_name="FUNCTION_NOT_FOUND", error_type="USER_ERROR", error_location=(1, 8), query_id="q1",
     )
-    with patch.object(sql_tools, "execute_query_sync", return_value=res):
+    with patch.object(query_result, "execute_query_counted", return_value=res):
         out = json.loads(tools.execute_trino_query.invoke({"sql": "SELECT ST_GeomFromText('POINT(1 1)')"}))
     assert out == {
         "ok": False,
@@ -79,7 +81,7 @@ def test_execute_tool_returns_trinos_error():
 
 
 def test_execute_tool_reports_exceptions_as_connection_error():
-    with patch.object(sql_tools, "execute_query_sync", side_effect=OSError("connection refused")):
+    with patch.object(query_result, "execute_query_counted", side_effect=OSError("connection refused")):
         out = json.loads(tools.execute_trino_query.invoke({"sql": "SELECT 1"}))
     assert out["error"]["name"] == "CONNECTION_ERROR"
     assert out["error"]["message"] == "connection refused"

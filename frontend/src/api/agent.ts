@@ -53,6 +53,14 @@ export interface ModelsResponse {
   list_error?: string | null;
 }
 
+export interface QueryResult {
+  columns: string[];
+  rows: unknown[][];
+  total_rows: number;
+  total_rows_exact: boolean;
+  query_id?: string | null;
+}
+
 export interface ChatResponse {
   thread_id: string;
   status: 'completed' | 'interrupted';
@@ -64,6 +72,8 @@ export interface ChatResponse {
   trace_id?: string;
   execution_path?: string[];
   is_unanswerable?: boolean;
+  /** The final result (also rendered as a table in `summary`): the first rows and the query's total row count. */
+  result?: QueryResult | null;
   // Deep Agent only
   verification?: string;
   confidence?: string;

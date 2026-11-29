@@ -55,6 +55,10 @@ class TrinoExecutionResult(BaseModel):
     error_code: int | None = None
     error_location: tuple[int, int] | None = None  # (line, column) of the offending token
     query_id: str | None = None
+    # Rows the query produced; with execute_query_counted, `rows` holds only the first of them. When counting
+    # stopped at count_limit, total_rows is that limit and total_rows_exact is False.
+    total_rows: int | None = None
+    total_rows_exact: bool = True
 
 
 def get_trino_connection(catalog: str | None = None, schema: str | None = None):
@@ -89,6 +93,46 @@ def get_trino_connection(catalog: str | None = None, schema: str | None = None):
     )
 
 
+_FETCH_BATCH = 1000
+
+
+def _fetch_all(cur) -> tuple[list, int, bool]:
+    rows = cur.fetchall()
+    return rows, len(rows), True
+
+
+def _fetch_counted(keep_rows: int, count_limit: int):
+    """Keep the first keep_rows rows and count the rest, up to count_limit; past it, cancel the query."""
+
+    def fetch(cur) -> tuple[list, int, bool]:
+        kept: list = []
+        total = 0
+        while batch := cur.fetchmany(_FETCH_BATCH):
+            if len(kept) < keep_rows:
+                kept.extend(batch[: keep_rows - len(kept)])
+            total += len(batch)
+            if total > count_limit:
+                try:
+                    cur.cancel()
+                except Exception as exc:
+                    logger.warning(f"[CoreTrinoClient] cancel after {count_limit} rows failed: {exc}")
+                return kept, count_limit, False
+        return kept, total, True
+
+    return fetch
+
+
+def execute_query_counted(
+    sql: str, keep_rows: int, count_limit: int, reuse_connection: bool = False
+) -> TrinoExecutionResult:
+    """Execute `sql` exactly as written; return its first `keep_rows` rows and how many rows it produced.
+
+    Rows are streamed and counted without being kept. Counting stops after `count_limit` rows: the query is
+    cancelled and the result reports total_rows=count_limit, total_rows_exact=False ("more than count_limit").
+    """
+    return _execute(sql, _fetch_counted(keep_rows, max(count_limit, keep_rows)), reuse_connection=reuse_connection)
+
+
 def execute_query_sync(
     sql: str,
     table_id: str = "",
@@ -104,6 +148,18 @@ def execute_query_sync(
     query); a failed query drops it so the next call reconnects. The kept connection uses the
     default catalog/schema, so a catalog or schema override always gets its own connection.
     """
+    return _execute(sql, _fetch_all, table_id, params, reuse_connection, catalog, schema)
+
+
+def _execute(
+    sql: str,
+    fetch,
+    table_id: str = "",
+    params: tuple | dict | list | None = None,
+    reuse_connection: bool = False,
+    catalog: str | None = None,
+    schema: str | None = None,
+) -> TrinoExecutionResult:
     reuse_connection = reuse_connection and catalog is None and schema is None
     start_time = time.time()
     log_sql = sql.strip().replace("\n", " ")[:300]
@@ -126,11 +182,11 @@ def execute_query_sync(
             cur.execute(sql, params)
         else:
             cur.execute(sql)
-        rows = cur.fetchall()
+        rows, total, exact = fetch(cur)
         columns = [desc[0] for desc in cur.description] if cur.description else []
         query_id = getattr(cur, "query_id", None)
         execution_time_ms = int((time.time() - start_time) * 1000)
-        logger.info(f"[CoreTrinoClient] OK — {len(rows)} rows in {execution_time_ms}ms")
+        logger.info(f"[CoreTrinoClient] OK — {total}{'' if exact else '+'} rows in {execution_time_ms}ms")
         cur.close()
         if not reuse_connection:
             conn.close()
@@ -141,6 +197,8 @@ def execute_query_sync(
             row_count=len(rows),
             execution_time_ms=execution_time_ms,
             query_id=query_id,
+            total_rows=total,
+            total_rows_exact=exact,
         )
     except Exception as exc:
         execution_time_ms = int((time.time() - start_time) * 1000)

@@ -24,7 +24,14 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel
 
 from deep_agent.answer.schema import ANSWER_RECEIVED, last_submission
-from deep_agent.answer.verification import match_execution, normalize_sql, validation_summary, verify_answer
+from deep_agent.answer.verification import (
+    answers_with,
+    differs_only_in_limit,
+    match_execution,
+    normalize_sql,
+    validation_summary,
+    verify_answer,
+)
 from deep_agent.context import REMINDER_NAME, current_turn
 
 logger = logging.getLogger(__name__)
@@ -135,6 +142,10 @@ def submit_fallback(tool_name: str, strict: bool = False) -> list[AgentMiddlewar
 
 NOT_RUN = ("Not submitted: this SQL has not run successfully in this turn. Run it with execute_trino_query, check "
            "its rows, have the semantic-validator review it, then submit it.")
+NOT_RUN_LIMIT = ("Not submitted: this exact SQL has not run in this turn. A query that differs from it only in its "
+                 "LIMIT ran, but with that LIMIT the rows differ (or can't be shown to be the same). Run this SQL "
+                 "exactly as you submit it with execute_trino_query, check its rows, have the semantic-validator "
+                 "review it, then submit it.")
 NOT_REVIEWED = ("Not submitted: the semantic-validator has not reviewed this exact SQL (a SQL that passed review "
                 "and was then changed counts as not reviewed; formatting differences don't matter). Submit exactly the "
                 "SQL that passed, or send this one to the semantic-validator (task) — the SQL in a ```sql block and "
@@ -161,8 +172,10 @@ _REVIEWED = ("pass", "fail", "needs_check")  # verdicts of a completed review
 class SubmitApprovalMiddleware(AgentMiddleware):
     """Accept submit_answer only when the SQL has both approvals — recorded before the submit.
 
-    1. ran: the SQL matches a successful execute_trino_query in this turn (a sample counts)
-    2. reviewed (when review is required): the latest semantic-validator verdict for this SQL is a pass —
+    1. ran: a successful execute_trino_query in this turn returned this SQL's rows — the same SQL, or one that
+       differs only in its outer LIMIT with provably the same rows (verification.answers_with)
+    2. reviewed (when review is required): the latest semantic-validator verdict for this SQL (or one returning
+       the same rows) is a pass —
        or a fail and the agent gives `validation_response` (a dispute, recorded and shown to the user).
        A needs_check verdict is not a pass: the agent runs the checks and asks for review again.
        If DEEP_AGENT_VALIDATOR_MAX_ROUNDS reviews already ran this turn, the SQL is accepted as not validated.
@@ -191,11 +204,13 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         if getattr(answer, "needs_clarification", None) or not answer.sql:
             return None
         executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
-        if match_execution(answer.sql, executed) is None:
-            return self._refuse(submission, NOT_RUN)
+        record = match_execution(answer.sql, executed)
+        if record is None:
+            return self._refuse(submission, NOT_RUN_LIMIT if differs_only_in_limit(answer.sql, executed) else NOT_RUN)
         sql = normalize_sql(answer.sql)
         records = list(state.get("semantic_validations") or [])
-        reviews = [r for r in records if r.get("sql") == sql and r["verdict"] in _REVIEWED]
+        reviews = [r for r in records if r["verdict"] in _REVIEWED
+                   and (r.get("sql") == sql or answers_with(r.get("sql"), record))]
         failed = bool(reviews) and reviews[-1]["verdict"] == "fail"
         dispute = (
             {"semantic_validations": [{"id": uuid.uuid4().hex, "verdict": "disputed", "sql": sql,
@@ -263,11 +278,12 @@ class AnswerVerificationMiddleware(AgentMiddleware):
     def after_agent(self, state, runtime) -> dict[str, Any] | None:
         executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
         final = verify_answer(state.get("structured_response"), executed)
+        record = match_execution(final["sql"], executed) if final.get("executed") else None
         final["recovered_from_text"] = any(
             (getattr(m, "additional_kwargs", None) or {}).get(RECOVERED_FLAG) for m in current_turn(state.get("messages") or [])
         )
         records = state.get("semantic_validations") or [] if self.has_reviewer else None
-        final["semantic_validation"] = validation_summary(records, final.get("sql"))
+        final["semantic_validation"] = validation_summary(records, final.get("sql"), record)
         return {"final_result": final, "structured_response": None}
 
     async def aafter_agent(self, state, runtime) -> dict[str, Any] | None:

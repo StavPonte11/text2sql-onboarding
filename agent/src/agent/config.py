@@ -11,7 +11,6 @@ class AgentSettings(BaseSettings):
     ESCA_API_KEY: str = ""
     ESCA_URL: str = "http://localhost:7010"
     ESCA_WRITE_ENABLED: bool = False
-    PREVIEW_ROWS_COUNT: int | None = None
     LLM_API_KEY: str = "ollama"
     LLM_BASE_URL: str = "http://localhost:11434/v1"
     LLM_MODEL: str = "gemma4:e4b"
@@ -45,11 +44,15 @@ class AgentSettings(BaseSettings):
     JEEN_METADATA_SEARCH_LIMIT: int = 10     # Max tables returned by the search tool
     JEEN_METADATA_PROFILE_TIMEOUT: float = 30.0  # Per-MCP-call timeout (seconds)
 
+    # ── Query results (both agents, see agent/utils/query_result.py) ───────────
+    # SQL runs exactly as written (no LIMIT is added); its rows are streamed and counted.
+    CONTEXT_MAX_ROWS: int = Field(default=10, gt=0)  # rows of a query result an LLM sees, with the total count
+    RESULT_MAX_ROWS: int = Field(default=100, gt=0)  # rows of the final result returned to the user
+    DISTINCT_VALUES_MAX_ROWS: int = Field(default=50, gt=0)  # deep agent get_column_distinct_values
+    ROW_COUNT_LIMIT: int = Field(default=100_000, gt=0)  # counting stops (query cancelled) after this many rows
+
     # ── Deep Agent ────────────────────────────────────────────────────────────
     DEEP_AGENT_SKILLS_DIR: str | None = None  # Override packaged skills dir (<dir>/<name>/SKILL.md)
-    # Row ceilings for the deep agent's SQL tools. Set to "none" (or empty) to disable the ceiling.
-    DEEP_AGENT_MAX_ROWS: int | None = Field(default=100, gt=0)  # execute_trino_query
-    DEEP_AGENT_MAX_SAMPLE_ROWS: int | None = Field(default=10, gt=0)  # get_sample_rows
     DEEP_AGENT_TRACING_ENABLED: bool = True  # Langfuse callbacks, span metadata and run scores
     DEEP_AGENT_CLARIFICATIONS_ENABLED: bool = False  # let the model ask a clarifying question instead of answering
     # serving = guardrails so today's model answers reliably (reviewer required, submit fallback);
@@ -125,7 +128,7 @@ class AgentSettings(BaseSettings):
     # ── G2-05: Redis Schema Cache ─────────────────────────────────────────────
     SCHEMA_CACHE_TTL: int = Field(default=600, gt=0)    # seconds — DDL content
 
-    @field_validator("DEEP_AGENT_MAX_ROWS", "DEEP_AGENT_MAX_SAMPLE_ROWS", "DEEP_AGENT_VALIDATOR_MAX_ROUNDS", mode="before")
+    @field_validator("DEEP_AGENT_VALIDATOR_MAX_ROUNDS", mode="before")
     @classmethod
     def _no_limit(cls, value):
         # Env vars can't hold None; these spellings mean "no limit".

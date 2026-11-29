@@ -10,8 +10,8 @@ from agent.config import settings
 from agent.langfuse_client import langfuse_client
 from agent.llm import get_llm
 from agent.utils.esca import get_esca_client
+from agent.utils.query_result import context_rows, count_note, count_text, result_table_markdown
 from agent.utils.serialization import json_serial
-from agent.utils.esca import get_esca_client
 
 async def get_esca_preview(esca_id: str, limit: int | None = None) -> str:
     """Load data from Esca and return a preview of the columns and the rows."""
@@ -49,41 +49,22 @@ async def finalizer_node(state: AgentState, config: RunnableConfig | None = None
     await publish_node_event(thread_id, "finalizer")
 
     raw_data_ref = state.get("raw_data_ref")
-    inline_result_rows = state.get("inline_result_rows")
-    inline_result_columns = state.get("inline_result_columns")
+    final_result = state.get("final_result")
     runtime_flags = state.get("runtime_flags") or {}
     llm = get_llm("finalizer", runtime_flags=runtime_flags)
 
-    esca_write_enabled = (
-        str(
-            runtime_flags.get("ESCA_WRITE_ENABLED", settings.ESCA_WRITE_ENABLED)
-        ).lower()
-        == "true"
-    )
-
-    raw_limit = runtime_flags.get("PREVIEW_ROWS_COUNT", settings.PREVIEW_ROWS_COUNT)
-    limit = int(raw_limit) if raw_limit is not None else None
-    preview_str = ""
-    if not esca_write_enabled or not raw_data_ref:
-        if inline_result_rows is not None:
-            preview_rows = inline_result_rows[:limit] if limit is not None else inline_result_rows
-            if inline_result_columns:
-                columns = inline_result_columns
-            elif preview_rows and isinstance(preview_rows[0], dict):
-                columns = list(preview_rows[0].keys())
-            else:
-                columns = []
-            preview_info = {
-                "columns": columns,
-                "preview_rows": preview_rows,
-                "preview_count": len(preview_rows),
-                "total_rows": len(inline_result_rows),
-            }
-            preview_str = json.dumps(preview_info, indent=2, default=str)
-        else:
-            preview_str = "No data reference found."
+    if final_result is not None:
+        # The LLM sees up to CONTEXT_MAX_ROWS rows and the total; the user gets the table (below).
+        preview_rows = context_rows(final_result["rows"])
+        preview_str = json.dumps({
+            "columns": final_result["columns"],
+            "preview_rows": preview_rows,
+            "preview_count": len(preview_rows),
+            "total_rows": count_text(final_result["total_rows"], final_result["total_rows_exact"]),
+            "note": count_note(len(preview_rows), final_result["total_rows"], final_result["total_rows_exact"]),
+        }, default=json_serial, indent=2)
     else:
-        preview_str = await get_esca_preview(raw_data_ref, limit=limit)
+        preview_str = await get_esca_preview(raw_data_ref, limit=settings.CONTEXT_MAX_ROWS)
 
     prompt_name = settings.LANGFUSE_PROMPT_FINALIZER
     langfuse_prompt = langfuse_client.get_prompt(prompt_name)
@@ -107,8 +88,12 @@ async def finalizer_node(state: AgentState, config: RunnableConfig | None = None
         }
     )
 
+    summary = response.content
+    if final_result is not None and final_result["columns"]:
+        summary = f"{summary}\n\n{result_table_markdown(final_result)}"
+
     return {
-        "summary": response.content,
+        "summary": summary,
         "sql_query": final_sql_query,
         "sql_explanation": state.get("sql_explanation", ""),
         "execution_path": ["finalizer"],

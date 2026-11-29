@@ -2,13 +2,16 @@
 SQL tools: run read-only queries on Trino, sample a table, list a column's distinct values, and
 dry-run a query (validate_sql).
 
-Every statement goes through agent.utils.sql_guard (one read-only statement, row ceiling, safe
-identifiers). Failures carry Trino's own error unchanged (deep_agent.tools.trino_errors). A
-successful execute_trino_query is recorded in state so the final answer can be bound to it
-(deep_agent.answer.verification).
+Every statement goes through agent.utils.sql_guard (one read-only statement, safe identifiers) and runs
+as written: no LIMIT is added. How many rows the model sees is decided when they are read
+(agent.utils.query_result): at most CONTEXT_MAX_ROWS (distinct values: DISTINCT_VALUES_MAX_ROWS), always
+with the total count. Failures carry Trino's own error unchanged (deep_agent.tools.trino_errors). A
+successful execute_trino_query is recorded in state, with up to RESULT_MAX_ROWS rows for the user's
+answer (deep_agent.answer.verification).
 """
 
 import logging
+from typing import Any
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import tool
@@ -17,9 +20,9 @@ from langgraph.types import Command
 import deep_agent.tools.trino_errors as trino_errors
 from agent.config import settings
 from agent.utils import sql_guard
+from agent.utils.query_result import count_note, run_query, totals
 from agent.utils.sql import clean_sql
-from agent.utils.sql_guard import effective_cap
-from core.trino import execute_query_sync
+from core.trino import TrinoExecutionResult, execute_query_sync
 from deep_agent.answer.verification import executed_query_record
 from deep_agent.context import Runtime
 from deep_agent.observability import annotate_current_span
@@ -28,25 +31,13 @@ from deep_agent.tools.envelope import fail, ok
 logger = logging.getLogger(__name__)
 
 
-def _run_sql(sql: str, row_cap: int | None, requested: int | None = None) -> str:
-    """Run guarded SQL; when the requested row count was reduced to the configured ceiling, say so."""
-    content, payload = _execute(sql, row_cap)
-    if payload is None or requested is None or row_cap is None or requested <= row_cap:
-        return content
-    return ok({**payload, "notice": f"limit reduced from {requested} to {row_cap} (the configured ceiling) — "
-                                    "asking for more returns the same rows"})
+def _execute(sql: str, keep_rows: int | None = None) -> tuple[str | None, TrinoExecutionResult | None]:
+    """Run already-guarded SQL. Returns (failure envelope, None) or (None, result).
 
-
-def _execute(sql: str, row_cap: int | None) -> tuple[str, dict | None]:
-    """Execute already-guarded SQL that fetches up to row_cap + 1 rows; report truncation.
-
-    Returns (envelope, success payload or None).
-    row_cap=None means no ceiling: every returned row is passed through.
-    Telemetry (query id, timing, row count / Trino error) goes both into the envelope
-    and onto the current Langfuse tool observation.
+    Telemetry (query id, timing, row counts / Trino error) goes onto the current Langfuse tool observation.
     """
     try:
-        res = execute_query_sync(sql, reuse_connection=True)
+        res = run_query(sql, keep_rows=keep_rows, reuse_connection=True)
     except Exception as e:
         err = trino_errors.from_exception(e)
         annotate_current_span({"error_name": err["name"]}, level="ERROR")
@@ -61,40 +52,45 @@ def _execute(sql: str, row_cap: int | None) -> tuple[str, dict | None]:
             "error_type": err.get("type"),
         }, level="ERROR")
         return fail(err), None
-
-    rows = res.rows or []
-    truncated = row_cap is not None and len(rows) > row_cap
-    if truncated:
-        rows = rows[:row_cap]
+    total, exact = totals(res)
     annotate_current_span({
         "trino_query_id": res.query_id,
         "execution_time_ms": res.execution_time_ms,
-        "row_count": len(rows),
-        "truncated": truncated,
+        "total_rows": total,
+        "total_rows_exact": exact,
     })
-    payload = {
+    return None, res
+
+
+def _shown(res: TrinoExecutionResult, max_rows: int, noun: tuple[str, str] = ("row", "rows")) -> dict[str, Any]:
+    """What the model sees of a result: its first rows, the total, and one line saying both."""
+    rows = res.rows[:max_rows]
+    total, exact = totals(res)
+    return {
         "columns": res.columns,
-        "row_count": len(rows),
-        "truncated": truncated,
         "rows": rows,
+        "total_rows": total,
+        "total_rows_exact": exact,
+        "note": count_note(len(rows), total, exact, noun),
         "query_id": res.query_id,
         "execution_time_ms": res.execution_time_ms,
     }
-    return ok(payload), payload
 
 
 @tool
-def execute_trino_query(sql: str, limit: int | None = None, runtime: Runtime = None) -> str | Command:
+def execute_trino_query(sql: str, runtime: Runtime = None) -> str | Command:
     """
-    Executes a read-only Trino SQL query and returns the resulting rows.
+    Executes a read-only Trino SQL query and returns its first rows and its total row count.
 
     Use this to test SQL queries against the actual database and perform exploratory data analysis.
     Only a single SELECT / WITH (or SHOW / DESCRIBE) statement is accepted; anything that writes,
     multiple statements, SQL comments and TABLE(...) pass-through functions are rejected with
     error.name FORBIDDEN_STATEMENT.
 
-    Results are capped at a configured row ceiling (when one is set): an outer LIMIT is enforced
-    automatically, and data.truncated is true when more rows existed than were returned.
+    The query runs exactly as you wrote it. You see its first rows (up to a configured number) in
+    data.rows, and data.total_rows is how many rows it returned in total (data.note says both). Very
+    large results are counted only up to a limit (data.total_rows_exact is then false). Don't add a
+    LIMIT just to see fewer rows; write LIMIT only when the answer itself needs it (e.g. a top N).
 
     On failure, error carries Trino's own error, unmodified:
     - error.name: Trino's error code (e.g. SYNTAX_ERROR, COLUMN_NOT_FOUND, TYPE_MISMATCH,
@@ -108,48 +104,52 @@ def execute_trino_query(sql: str, limit: int | None = None, runtime: Runtime = N
     Args:
         sql (str): The exact Trino SQL query string to execute. Markdown fences and trailing
                    semicolons are stripped automatically.
-        limit (int, optional): Maximum number of rows to return. Defaults to the configured row
-                   ceiling; a larger value is reduced to that ceiling.
     """
-    row_cap = effective_cap(limit, settings.DEEP_AGENT_MAX_ROWS)
     try:
-        guarded = sql_guard.prepare(clean_sql(sql), row_cap)
+        guarded = sql_guard.prepare(clean_sql(sql))
     except sql_guard.GuardError as e:
         return fail(trino_errors.forbidden(str(e)))
-    content, payload = _execute(guarded.sql, guarded.row_cap if guarded.is_query else settings.DEEP_AGENT_MAX_ROWS)
-    if payload is None or not guarded.is_query or runtime is None or not runtime.tool_call_id:
+    failure, res = _execute(guarded.sql)
+    if res is None:
+        return failure
+    content = ok(_shown(res, settings.CONTEXT_MAX_ROWS))
+    if not guarded.is_query or runtime is None or not runtime.tool_call_id:
         return content
     # Record the successful execution so the final answer can be bound to it (deep_agent.answer.verification).
     return Command(update={
-        "executed_queries": [executed_query_record(sql, guarded.sql, payload, row_cap)],
+        "executed_queries": [executed_query_record(sql, guarded.sql, res)],
         "messages": [ToolMessage(content=content, tool_call_id=runtime.tool_call_id, name="execute_trino_query")],
     })
 
 
 @tool
-def get_sample_rows(table_name: str, limit: int = 5) -> str:
+def get_sample_rows(table_name: str) -> str:
     """
-    Retrieves a small number of raw data rows from a table using a live Trino query.
+    Retrieves a few raw data rows from a table using a live Trino query.
 
     Use this only when schema profiles don't provide enough context and you must see exact raw
     data formats (e.g., date formatting, nested JSON structure, exact string casing).
-    Do NOT use this for counting or aggregating data.
+    Do NOT use this for counting or aggregating data (the table's size is not counted).
 
     Args:
         table_name (str): The fully qualified exact name of the table, e.g. '"catalog"."schema"."table"'.
-        limit (int): The number of rows to sample. Defaults to 5 (bounded by the configured sample ceiling).
     """
-    requested = limit if limit is not None else 5
-    row_cap = effective_cap(requested, settings.DEEP_AGENT_MAX_SAMPLE_ROWS)
+    rows = settings.CONTEXT_MAX_ROWS
     try:
-        sql = sql_guard.sample_rows_sql(table_name, row_cap)
+        sql = sql_guard.sample_rows_sql(table_name, rows)
     except sql_guard.GuardError as e:
         return fail(trino_errors.forbidden(str(e)))
-    return _run_sql(sql, row_cap, requested)
+    failure, res = _execute(sql, keep_rows=rows)
+    if res is None:
+        return failure
+    note = (f"A sample of {len(res.rows)} rows from the table." if len(res.rows) >= rows
+            else f"The table has {len(res.rows)} rows.")
+    return ok({"columns": res.columns, "rows": res.rows, "note": note,
+               "query_id": res.query_id, "execution_time_ms": res.execution_time_ms})
 
 
 @tool
-def get_column_distinct_values(table_name: str, column_name: str, limit: int = 50) -> str:
+def get_column_distinct_values(table_name: str, column_name: str) -> str:
     """
     Executes a live Trino query to fetch unique values for a specific column.
     Use this to see exact existing strings in the database before writing an exact-match WHERE clause.
@@ -159,23 +159,27 @@ def get_column_distinct_values(table_name: str, column_name: str, limit: int = 5
       5-20 possible valid values, and the catalog doesn't already list all of them.
 
     DO NOT USE FOR:
-    - High-cardinality columns (`large_categorical`, `large_unit_id`, names, SKUs, cities). Dumping 50-100
-      random values from a table with thousands of entities wastes tokens and latency without finding the
+    - High-cardinality columns (`large_categorical`, `large_unit_id`, names, SKUs, cities). Listing
+      arbitrary values from a table with thousands of entities wastes tokens and latency without finding the
       specific entity you need. Use `search_column_values` instead for targeted entity search.
     - Numeric, date, or continuous columns (checking unique values is meaningless for value matching).
     - Columns whose values the catalog already lists in full ("values (all)").
 
+    Returns the first distinct values (up to a configured number) in data.rows, and data.total_rows =
+    how many distinct values the column has (data.note says both).
+
     Args:
         table_name (str): The fully qualified exact name of the table.
         column_name (str): The exact name of the column (plain or double-quoted; spaces and Hebrew are fine).
-        limit (int): Maximum distinct values to return. Defaults to 50; data.truncated is true when more exist.
     """
-    row_cap = max(1, int(limit)) if limit is not None else 50
     try:
-        sql = sql_guard.distinct_values_sql(table_name, column_name, row_cap)
+        sql = sql_guard.distinct_values_sql(table_name, column_name)
     except sql_guard.GuardError as e:
         return fail(trino_errors.forbidden(str(e)))
-    return _run_sql(sql, row_cap)
+    failure, res = _execute(sql, keep_rows=settings.DISTINCT_VALUES_MAX_ROWS)
+    if res is None:
+        return failure
+    return ok(_shown(res, settings.DISTINCT_VALUES_MAX_ROWS, ("distinct value", "distinct values")))
 
 
 _VALIDATE_PREFIX = "EXPLAIN (TYPE VALIDATE) "
