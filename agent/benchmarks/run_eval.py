@@ -519,6 +519,20 @@ def report(cases: list[dict], drafts: dict, results: dict, configs: dict) -> str
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
+def describe_settings(configs: dict) -> dict:
+    """What each setting means in rows: the refiner's limit and the most rows it can really be shown."""
+    out = {}
+    for name, rows in configs.items():
+        seen = _limit(rows)
+        if rows is None or rows >= JEEN_CAP:
+            text = (f"{name}: the refiner is shown every row of a result, at most {JEEN_CAP} "
+                    f"(Jeen's run_query cap), so in practice a limit of {JEEN_CAP}")
+        else:
+            text = f"{name}: the refiner is shown only the first {rows} rows of each result"
+        out[name] = {"refiner_preview_rows": rows, "rows_refiner_can_see_at_most": seen, "meaning": text}
+    return out
+
+
 def parse_setting(s: str) -> tuple[str, int | None]:
     """NAME=ROWS, ROWS a number or "all" (no limit)."""
     name, _, rows = s.partition("=")
@@ -638,7 +652,19 @@ async def main() -> None:
     infra = {c["id"] for c in cases if drafts.get(c["id"], {}).get("infra_error")
              or any(r.get("infra_error") for r in results[c["id"]].values())}
     all_cases, cases = cases, [c for c in cases if c["id"] not in infra]
-    text = report(cases, drafts, results, configs) + token_rate_report(cases, drafts, results, configs, _tpm_limit)
+    info = {
+        "settings": describe_settings(configs),
+        "rules": {"tokens_per_minute_per_question": _tpm_limit, "agent_outer_limit_removed": _strip_agent_limit,
+                  "mode": args.mode, "concurrency": args.concurrency if args.mode == "fast" else 1,
+                  "llm_temperature": 0.0, "sql_backend": "jeen (run_query on the question's connection)"},
+        "cases_file": str(args.cases), "questions": len(all_cases), "finished": datetime.datetime.now().isoformat(timespec="seconds"),
+    }
+    (out / "run_info.json").write_text(json.dumps(info, indent=1))
+    header = "== settings\n" + "\n".join(f"  {v['meaning']}" for v in info["settings"].values())
+    header += (f"\n== rules: {_tpm_limit or 'no'} tokens per minute per question | agent's own LIMIT "
+               f"{'removed' if _strip_agent_limit else 'kept'} | mode {info['rules']['mode']} "
+               f"(concurrency {info['rules']['concurrency']})")
+    text = header + "\n" + report(cases, drafts, results, configs) + token_rate_report(cases, drafts, results, configs, _tpm_limit)
     if infra:
         text += (f"\n\ninfrastructure errors: {len(infra)} of {len(all_cases)} questions left out of every number above "
                  f"(re-run the same command to retry them): {sorted(infra)[:20]}")
