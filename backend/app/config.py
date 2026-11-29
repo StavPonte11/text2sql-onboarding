@@ -57,10 +57,6 @@ class Settings(BaseSettings):
         "mcp_d61337a926f6b1e1c88218994c731c28d64ff925918a2dd384c89db1383ee7e3"
     )
     JEEN_METADATA_CONNECTION_ID: int = 89
-    # Jeen's prompt-lab endpoint (the Prompt tab's tests): only keys with
-    # "Prompt lab" turned on in Jeen may use it. Empty: JEEN_METADATA_MCP_URL
-    # + "/prompt-lab".
-    JEEN_PROMPT_LAB_MCP_URL: str = ""
 
     # Bearer key for the read-only /api/export endpoints (scripts outside the
     # app, which can't sign in with SSO). Empty: those endpoints are off.

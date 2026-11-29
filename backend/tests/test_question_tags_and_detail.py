@@ -130,13 +130,8 @@ async def test_pairs_survive_a_knowledge_questions_failure():
     assert result == [{"question": "a?", "tags": []}]
 
 
-def _jeen_session(
-    *answers, tools=("list_prompt_tests", "get_sql_pairs"), unreachable=()
-):
-    """
-    A fake Jeen MCP session whose call_tool gives each answer in turn. Opening
-    a URL ending in one of `unreachable` fails; session.urls lists those opened.
-    """
+def _jeen_session(*answers, tools=("list_prompt_tests", "get_sql_pairs")):
+    """A fake Jeen MCP session whose call_tool gives each answer in turn."""
     import json
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -156,13 +151,9 @@ def _jeen_session(
         return SimpleNamespace(tools=[SimpleNamespace(name=name) for name in tools])
 
     @asynccontextmanager
-    async def session(url=None):
-        session.urls.append(url)
-        if url and url.endswith(tuple(unreachable)):
-            raise RuntimeError(f"{url}: 403 Forbidden")
+    async def session():
         yield SimpleNamespace(call_tool=call_tool, list_tools=list_tools)
 
-    session.urls = []
     return session, calls
 
 
@@ -1120,33 +1111,3 @@ async def test_jeen_without_prompt_tests_gives_the_knowledge_pairs():
         result = await fetch_jeen_sql_pairs(6)
     assert result == pairs
     assert calls == [("get_sql_pairs", {"connection_id": 6})]
-
-
-@pytest.mark.asyncio
-async def test_golden_questions_come_from_the_prompt_lab_endpoint():
-    """Jeen serves the Prompt tab's tests on /prompt-lab, to Prompt-lab keys."""
-    session, _ = _jeen_session({"tests": [_test(5)], "next_offset": None})
-    with (
-        patch("app.services.jeen_metadata.get_jeen_mcp_session", session),
-        patch("app.services.jeen_metadata.settings.JEEN_PROMPT_LAB_MCP_URL", ""),
-        patch(
-            "app.services.jeen_metadata.settings.JEEN_METADATA_MCP_URL",
-            "http://jeen/api/mcp/",
-        ),
-    ):
-        pairs = await fetch_jeen_sql_pairs(7)
-    assert session.urls == ["http://jeen/api/mcp/prompt-lab"]
-    assert [p["prompt_test_id"] for p in pairs] == [5]
-
-
-@pytest.mark.asyncio
-async def test_without_the_prompt_lab_endpoint_the_main_one_is_used():
-    """An older Jeen, or a key without Prompt lab: the tests on /api/mcp."""
-    session, calls = _jeen_session(
-        {"tests": [_test(5)], "next_offset": None}, unreachable=("/prompt-lab",)
-    )
-    with patch("app.services.jeen_metadata.get_jeen_mcp_session", session):
-        pairs = await fetch_jeen_sql_pairs(7)
-    assert session.urls[0].endswith("/prompt-lab") and session.urls[1] is None
-    assert [p["prompt_test_id"] for p in pairs] == [5]
-    assert [name for name, _ in calls] == ["list_prompt_tests"]
