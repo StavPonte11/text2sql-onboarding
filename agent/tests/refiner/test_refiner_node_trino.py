@@ -191,9 +191,9 @@ async def test_trino_exec_memory_shield_truncation(
         runtime_flags={"ESCA_WRITE_ENABLED": False, "PREVIEW_ROWS_COUNT": 15},
     )
 
-    with patch("agent.nodes.refiner.settings.PREVIEW_ROWS_COUNT", 15):
+    with patch("agent.nodes.refiner.REFINER_PREVIEW_ROWS", 15):
         result = await trino_exec_node(state)
-    
+
         # 1. Full data is preserved for state/ESCA
         assert result["current_result_row_count"] == 100
         assert len(result["inline_result_rows"]) == 100

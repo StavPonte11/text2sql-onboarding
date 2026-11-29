@@ -7,6 +7,7 @@ from agent.utils.redis_publisher import publish_node_event
 from agent.state import AgentState
 from core.trino import execute_query_sync
 from agent.config import settings
+from agent.utils import sql_executor
 from agent.langfuse_client import langfuse_client
 from langchain_core.prompts import ChatPromptTemplate
 from agent.llm import get_llm
@@ -26,6 +27,9 @@ def build_refiner_schema_context(state: AgentState) -> str:
     if catalog:
         return catalog
     return "No schema context available."
+
+
+REFINER_PREVIEW_ROWS: int | None = 50  # rows of a query result shown to the refiner LLM (None = every row)
 
 
 JEEN_METADATA_FIELD_VALUES_ALL = "— values (all):"
@@ -355,7 +359,7 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
 
 
     try:
-        result = await asyncio.to_thread(execute_query_sync, sql)
+        result, total_rows = await sql_executor.execute(sql, runtime_flags, state.get("connection_id"), trino=execute_query_sync)
         success = result.success
         trino_error = result.error_message or "Unknown Trino error"
         if not success:
@@ -393,7 +397,7 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
         esca_write_failed = False
         inline_result_rows = result.rows
         inline_result_columns = result.columns
-        row_count = len(inline_result_rows) if inline_result_rows else 0
+        row_count = total_rows if inline_result_rows else 0  # exact, even when the backend returned fewer rows
 
         # Log successful attempt to history
         attempt_history.append({
@@ -440,7 +444,7 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
             "attempt_history": attempt_history,
             "execution_path": ["trino_exec"],
             "current_result_row_count": row_count,
-            "current_result_data": str([inline_result_columns] + inline_result_rows[:settings.PREVIEW_ROWS_COUNT])
+            "current_result_data": str([inline_result_columns] + inline_result_rows[:REFINER_PREVIEW_ROWS])
             if inline_result_rows
             else "[]",
         }
