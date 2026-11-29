@@ -284,6 +284,9 @@ def infra_reason(*texts) -> str | None:
     return None
 
 
+QUESTION_TIMEOUT_S = 900  # a call that never returns (LLM or Jeen) must not hold a run forever
+
+
 async def preflight(connection_ids) -> list[str]:
     """One SELECT 1 per connection; returns the failures (empty = every database answers)."""
     problems = []
@@ -600,13 +603,23 @@ async def main() -> None:
             cid = c["id"]
             fresh = cid not in drafts
             if fresh:
-                drafts[cid] = await draft(c, base)
-                mark_infra_draft(drafts[cid])
+                try:
+                    drafts[cid] = await asyncio.wait_for(draft(c, base), QUESTION_TIMEOUT_S)
+                    mark_infra_draft(drafts[cid])
+                except asyncio.TimeoutError:
+                    drafts[cid] = {"draft_sql": "", "draft_error": f"timed out after {QUESTION_TIMEOUT_S}s",
+                                   "infra_error": f"timed out after {QUESTION_TIMEOUT_S}s", "draft_correct": False,
+                                   "draft_seconds": QUESTION_TIMEOUT_S, "draft_tokens": [], "state": {}}
                 await save()
             d = drafts[cid]
             if name not in results[cid] and d["draft_sql"] and not d.get("rate_limited") and not d.get("infra_error"):
-                results[cid][name] = await refine(c, d, replay=not fresh)
-                mark_infra(results[cid][name])
+                try:
+                    results[cid][name] = await asyncio.wait_for(refine(c, d, replay=not fresh), QUESTION_TIMEOUT_S)
+                    mark_infra(results[cid][name])
+                except asyncio.TimeoutError:
+                    results[cid][name] = {"final_sql": "", "correct": False, "seconds": QUESTION_TIMEOUT_S, "rounds": [],
+                                          "tokens": [], "error": f"timed out after {QUESTION_TIMEOUT_S}s",
+                                          "infra_error": f"timed out after {QUESTION_TIMEOUT_S}s", "satisfied": False}
                 await save()
             done[0] += 1
             r = results[cid].get(name)
