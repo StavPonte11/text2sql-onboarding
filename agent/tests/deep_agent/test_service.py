@@ -253,3 +253,20 @@ async def test_a_subagent_step_is_named_by_its_subagent(published, input_str, in
     await publisher.on_tool_start({"name": "task"}, input_str, run_id=uuid.uuid4(), inputs=inputs)
     assert publisher.execution_path == [expected]
     assert published.await_args_list[-1].args[1:] == (expected, "active")
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_raises_is_a_reply_without_an_answer(published):
+    """e.g. the model server answered 500: the user gets a reply that says so, not a tool error (HTTP 502)."""
+    from types import SimpleNamespace
+
+    class Failing:
+        async def ainvoke(self, *a, **k):
+            raise RuntimeError("Error code: 500 - unexpected tokens remaining in message header")
+
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
+    r = await run_deep_chat(connection_id=89, query="q", thread_id="deep-fail", agent=Failing())
+    assert r["status"] == "completed" and r["verification"] == "no_answer" and r["is_unanswerable"] is True
+    assert "שגיאה בהרצת הסוכן (RuntimeError: Error code: 500" in r["summary"]

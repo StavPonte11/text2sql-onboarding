@@ -143,3 +143,19 @@ def test_drop_markdown_tables():
                                           "סוף.")
     assert drop_markdown_tables("| not | a table |\nplain") == "| not | a table |\nplain"  # no separator row
     assert drop_markdown_tables("טקסט\n\n|a|b|\n|:---|---:|\n|1|2|") == "טקסט"
+
+
+@pytest.mark.asyncio
+async def test_structured_run_that_raises_is_a_reply_without_an_answer():
+    """The structured graph raised (e.g. the model server answered 500): a normal reply, not a tool error."""
+    import json
+    from unittest.mock import AsyncMock, patch
+
+    from agent import mcp_server
+
+    with patch.object(mcp_server.agent_graph, "ainvoke", AsyncMock(side_effect=RuntimeError("Error code: 500"))):
+        result, failure = await mcp_server._invoke_graph({"user_query": "q"}, {"configurable": {"thread_id": "t"}})
+    assert result is None and isinstance(failure, RuntimeError)
+    out = json.loads(mcp_server.failed_response("t", failure))
+    assert out["status"] == "completed" and out["is_unanswerable"] is True and "error" not in out
+    assert out["summary"] == "⚠️ לא התקבלה תשובה: שגיאה בהרצת הסוכן (RuntimeError: Error code: 500)"

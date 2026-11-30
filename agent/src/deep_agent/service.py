@@ -38,6 +38,7 @@ from agent.llm import get_llm
 from agent.utils.redis_publisher import publish_node_event
 from deep_agent import observability
 from deep_agent.agent import create_deep_agent
+from agent.utils.failures import run_failure
 from deep_agent.answer.render import render_markdown
 from deep_agent.context import DeepAgentContext, current_turn
 from deep_agent.prompts.registry import PROMPT_KEYS, load_prompt
@@ -248,6 +249,10 @@ async def run_deep_chat(
         state = (await agent.aget_state(config)).values
         final_result = {"status": "no_answer", "executed": False,
                         "error": f"stopped after {timeout_s:g}s: the caller does not wait longer"}
+    except Exception as exc:  # e.g. the model server answered 500: a reply that says so, not an error page
+        logger.exception("deep agent run %s failed", thread_id)
+        state = (await agent.aget_state(config)).values
+        final_result = {"status": "no_answer", "executed": False, "error": run_failure(exc)}
 
     await publish_node_event(thread_id, "deep:answer", "completed")
     execution_path = list(publisher.execution_path)
