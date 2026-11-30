@@ -53,3 +53,6 @@ junit.xml
 certs
 # Image tars from build_openshift.sh
 /openshift-images/
+
+# Trino mTLS client certs
+azure-trino-certs/
