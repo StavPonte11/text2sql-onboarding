@@ -10,7 +10,7 @@ from agent.config import settings
 from agent.langfuse_client import langfuse_client
 from agent.llm import get_llm
 from agent.utils.esca import get_esca_client
-from agent.utils.query_result import context_rows, count_note, count_text, result_table_markdown
+from agent.utils.query_result import context_rows, count_note, count_text, drop_markdown_tables, result_table_markdown
 from agent.utils.serialization import json_serial
 
 async def get_esca_preview(esca_id: str, limit: int | None = None) -> str:
@@ -90,7 +90,8 @@ async def finalizer_node(state: AgentState, config: RunnableConfig | None = None
 
     summary = response.content
     if final_result is not None and final_result["columns"]:
-        summary = f"{summary}\n\n{result_table_markdown(final_result)}"
+        # The user's table is Trino's rows; a table the LLM typed anyway (its prompt says not to) is dropped
+        summary = f"{drop_markdown_tables(summary)}\n\n{result_table_markdown(final_result)}"
 
     return {
         "summary": summary,

@@ -23,6 +23,8 @@ def render_markdown(final_result: dict[str, Any]) -> str:
     elif final_result.get("status") == "no_answer":
         reason = final_result.get("error")
         parts.append("⚠️ לא התקבלה תשובה סופית" + (f": {reason}" if reason else "."))
+        if final_result.get("model_note"):  # the model's own words on why it couldn't answer
+            parts.append("**הסבר הסוכן:**\n" + final_result["model_note"])
     elif final_result.get("error"):
         parts.append(f"⚠️ לא ניתן היה להריץ את השאילתה הסופית: {final_result['error']}")
 

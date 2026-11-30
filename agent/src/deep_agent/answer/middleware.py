@@ -272,6 +272,14 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         return self.after_model(state, runtime)
 
 
+def _last_model_text(turn: list) -> str | None:
+    """What the model last wrote this turn, when it ended without an answer (e.g. why it couldn't answer)."""
+    for message in reversed(turn):
+        if isinstance(message, AIMessage) and message.text.strip():
+            return message.text.strip()
+    return None
+
+
 class AnswerVerificationMiddleware(AgentMiddleware):
     """Bind each turn's structured answer to SQL executed in that turn and its real rows.
 
@@ -284,7 +292,8 @@ class AnswerVerificationMiddleware(AgentMiddleware):
     in the thread; from the first reset on, it ends the run instead.
 
     after_agent keeps the answer only as plain data in final_result and drops the pydantic object:
-    checkpoints can't restore the dynamically built `submit_answer` class.
+    checkpoints can't restore the dynamically built `submit_answer` class. A turn that ends without an answer
+    keeps the model's last text as final_result["model_note"], so the user sees why (e.g. the database was down).
 
     has_reviewer: whether final_result gets a review summary — the reviewer is available ("always" or
     "on_demand"); with review off it is None.
@@ -320,6 +329,8 @@ class AnswerVerificationMiddleware(AgentMiddleware):
         )
         records = state.get("semantic_validations") or [] if self.has_reviewer else None
         final["semantic_validation"] = validation_summary(records, final.get("sql"), record)
+        if final["status"] == "no_answer":
+            final["model_note"] = _last_model_text(current_turn(state.get("messages") or []))
         return {"final_result": final, "structured_response": None}
 
     async def aafter_agent(self, state, runtime) -> dict[str, Any] | None:

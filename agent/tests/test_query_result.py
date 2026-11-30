@@ -114,3 +114,32 @@ def test_structured_response_serializes_trino_values():
              "total_rows": 1, "total_rows_exact": True, "query_id": "q"}
     out = json.loads(completed_response("t", {"summary": "s", "final_result": final}, "SELECT 1", None, False))
     assert out["result"]["rows"] == [["2026-11-29", "1.50"]] and out["result"]["total_rows"] == 1
+
+
+@pytest.mark.parametrize("value, shown", [
+    (13294.269999999999, "13294.27"), (109809273.99993837, "109809273.9999"), (1.0003, "1.0003"), (2.0, "2"),
+    (0.1 + 0.2, "0.3"), (0.6930147058823529, "0.693"), (0.000012345, "1.234e-05"), (-3.14159265, "-3.1416"),
+    (0.0, "0"), (float("nan"), "nan"),
+])
+def test_numbers_show_readably(value, shown):
+    table = result_table_markdown({"columns": ["v"], "rows": [[value]], "total_rows": 1, "total_rows_exact": True})
+    assert table.splitlines()[2] == f"| {shown} |"
+
+
+@pytest.mark.parametrize("value, shown", [("1.50", "1.50"), ("13490.06", "13490.06"), ("100", "100"),
+                                          ("15.533333333333333", "15.5333"), ("0.333333333333", "0.3333")])
+def test_decimals_keep_their_scale_unless_it_is_long(value, shown):
+    import decimal
+    table = result_table_markdown({"columns": ["v"], "rows": [[decimal.Decimal(value)]], "total_rows": 1})
+    assert table.splitlines()[2] == f"| {shown} |"
+
+
+def test_drop_markdown_tables():
+    from agent.utils.query_result import drop_markdown_tables
+
+    text = ("## הלקוחות המובילים\n\nהסבר קצר.\n\n### סיכום התוצאות\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+            "### מה המשמעות?\n\n- נקודה | עם קו\n\nסוף.")
+    assert drop_markdown_tables(text) == ("## הלקוחות המובילים\n\nהסבר קצר.\n\n### מה המשמעות?\n\n- נקודה | עם קו\n\n"
+                                          "סוף.")
+    assert drop_markdown_tables("| not | a table |\nplain") == "| not | a table |\nplain"  # no separator row
+    assert drop_markdown_tables("טקסט\n\n|a|b|\n|:---|---:|\n|1|2|") == "טקסט"

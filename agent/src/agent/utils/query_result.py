@@ -9,6 +9,9 @@ as "more than ROW_COUNT_LIMIT").
 - The user gets up to RESULT_MAX_ROWS rows with the same total (result_view / result_table_markdown).
 """
 
+import math
+import re
+from decimal import Decimal
 from typing import Any
 
 from agent.config import settings
@@ -56,8 +59,30 @@ def result_view(res: TrinoExecutionResult) -> dict[str, Any]:
     }
 
 
+_DECIMALS_SHOWN = 4
+
+
+def _number(value: float | Decimal) -> str:
+    """A number for the table: at most 4 decimal places (trailing zeros dropped), 4 significant digits below 1.
+    Display only: the result's data keeps the exact value."""
+    if value == 0 or not math.isfinite(value):
+        return str(value) if value != 0 else "0"
+    text = format(value, f".{_DECIMALS_SHOWN}f" if abs(value) >= 1 else f".{_DECIMALS_SHOWN}g")
+    if "." in text and "e" not in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
 def _cell(value: Any) -> str:
-    return "" if value is None else str(value).replace("|", "\\|").replace("\n", " ")
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        text = _number(value)  # 13294.269999999999 -> 13294.27, 0.6930147058823529 -> 0.693
+    elif isinstance(value, Decimal) and value.as_tuple().exponent < -_DECIMALS_SHOWN:
+        text = _number(value)  # a computed decimal such as 15.533333333333333 -> 15.5333
+    else:
+        text = str(value)  # integers, text, dates, and decimals as stored (1.50)
+    return text.replace("|", "\\|").replace("\n", " ")
 
 
 def result_table_markdown(result: dict[str, Any]) -> str:
@@ -72,3 +97,36 @@ def result_table_markdown(result: dict[str, Any]) -> str:
         return table
     of = f"{total:,}" if exact else f"יותר מ-{total:,}"
     return table + f"\n\n_מוצגות {len(rows):,} מתוך {of} שורות._"
+
+
+_TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
+_TABLE_SEPARATOR = re.compile(r"^\s*\|(\s*:?-{3,}:?\s*\|)+\s*$")
+_HEADING = re.compile(r"^\s*#{1,6}\s")
+
+
+def drop_markdown_tables(text: str) -> str:
+    """`text` without Markdown tables (and without a heading left with nothing under it).
+
+    The user's result table is built from Trino's rows (result_table_markdown); a table an LLM typed into its
+    summary would repeat it, from at most the rows it saw, with values it may have retyped wrongly.
+    """
+    lines = text.splitlines()
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        j = i
+        while j < len(lines) and _TABLE_ROW.match(lines[j]):
+            j += 1
+        if j - i >= 2 and any(_TABLE_SEPARATOR.match(line) for line in lines[i:j]):
+            i = j  # a table: drop it
+            continue
+        kept.extend(lines[i:j] if j > i else [lines[i]])
+        i = max(j, i + 1)
+    out: list[str] = []
+    for n, line in enumerate(kept):
+        if _HEADING.match(line):
+            rest = next((later for later in kept[n + 1:] if later.strip()), None)
+            if rest is None or _HEADING.match(rest):
+                continue  # its section was only a table
+        out.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()

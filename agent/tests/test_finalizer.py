@@ -223,3 +223,20 @@ async def test_finalizer_handles_trino_values(mock_langfuse, mock_llm):
     sql_results = json.loads(mock_chain.ainvoke.call_args[0][0]["sql_results"])
     assert sql_results["preview_rows"] == [["2026-11-29", "2.50"]]
     assert "| 2026-11-29 | 2.50 |" in res["summary"]
+
+
+@pytest.mark.asyncio
+async def test_a_table_the_llm_writes_is_dropped_for_the_real_one(mock_langfuse, mock_llm):
+    """The finalizer summarizes; the user's table is Trino's rows, so a table the LLM typed (here with a wrong
+    currency) doesn't reach the user."""
+    state = {"user_query": "q", "sql_query": "s", "sql_explanation": "e", "raw_data_ref": None, "runtime_flags": {},
+             "final_result": {"columns": ["name", "revenue"], "rows": [["Willie", 13490.06]], "total_rows": 1,
+                              "total_rows_exact": True}}
+    mock_response = MagicMock()
+    mock_response.content = "## סיכום\n\nWillie מוביל.\n\n### טבלה\n\n| שם | הכנסות (₪) |\n|---|---|\n| Willie | 13,490 |"
+    with patch("agent.nodes.finalizer.ChatPromptTemplate.from_messages") as mock_from_messages:
+        mock_chain = MagicMock()
+        mock_chain.ainvoke = AsyncMock(return_value=mock_response)
+        mock_from_messages.return_value.__or__.return_value = mock_chain
+        res = await finalizer_node(state)
+    assert res["summary"] == "## סיכום\n\nWillie מוביל.\n\n| name | revenue |\n|---|---|\n| Willie | 13490.06 |"

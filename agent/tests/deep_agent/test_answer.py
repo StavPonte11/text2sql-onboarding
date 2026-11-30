@@ -204,3 +204,15 @@ async def test_a_real_tool_call_is_not_marked_recovered(policy_model):
 def test_sql_is_required():
     with pytest.raises(ValueError):
         SubmitAnswer(sql="", explanation_he="x", confidence="low")
+
+
+@pytest.mark.asyncio
+async def test_without_an_answer_the_user_sees_why(scripted_model):
+    """The model couldn't answer (e.g. every query failed) and said why in text: that reaches the user."""
+    why = "לא ניתן היה להריץ שאילתות: מסד הנתונים לא זמין."
+    model = scripted_model(AIMessage("טיוטה"), AIMessage(why))           # the second reply follows the reminder
+    agent = create_deep_agent(model=model)
+    result = await agent.ainvoke({"messages": [("user", "q")]}, {"configurable": {"thread_id": "why"}})
+    final = result["final_result"]
+    assert final["status"] == "no_answer" and final["model_note"] == why
+    assert render_markdown(final).endswith(f"**הסבר הסוכן:**\n{why}")
