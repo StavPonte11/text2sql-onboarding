@@ -726,3 +726,31 @@ async def test_no_second_reminder_without_work_in_between(scripted_model):
     assert _submit_results(state) == [NOT_RUN]
     assert _reminders(state) == 1
     assert state["final_result"]["status"] == "no_answer"
+
+
+# ── serving vs training for this round's changes ─────────────────────────────
+
+@pytest.mark.asyncio
+async def test_progress_reminders_are_serving_only(scripted_model):
+    """Serving rescues an answer written as text, again after real work; training observes and never reminds."""
+    script = lambda: scripted_model(AIMessage("טיוטה"), _execute(), AIMessage("התשובה: 42"), _submit())  # noqa: E731
+    serving = await _run(script(), mode="off", run_mode="serving", thread="srv")
+    main = script()
+    training = await _run(main, mode="off", run_mode="training", thread="trn")
+    assert _reminders(serving) == 2 and serving["final_result"]["status"] == "matched"
+    assert _reminders(training) == 0 and training["final_result"]["status"] == "no_answer"
+    assert len(main.seen) == 1                                   # the text ended the training run
+    assert training["final_result"]["model_note"] == "טיוטה"     # reported the same way in both modes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_mode", ["serving", "training"])
+async def test_submit_alone_and_the_limit_rule_are_the_same_in_both_modes(scripted_model, run_mode):
+    """Environment rules, not rescue: a submit sent with another call is refused and the call answered 'not run';
+    a LIMIT that cut nothing counts as the same SQL — in serving and in training alike."""
+    main = scripted_model(_together(_execute(f"{SQL} LIMIT 10"), _submit()), _execute(f"{SQL} LIMIT 10", call_id="e2"),
+                          _submit(SQL, call_id="s2"))
+    state = await _run(main, mode="off", run_mode=run_mode, thread=run_mode)
+    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    assert [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"] == [SKIPPED_WITH_SUBMIT]
+    assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
