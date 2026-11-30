@@ -103,13 +103,18 @@ class AnswerRecoveryMiddleware(AgentMiddleware):
 
 
 class SubmitReminderMiddleware(AgentMiddleware):
-    """Send the model back once per turn when it stops without calling its submit tool.
+    """Send the model back when it stops without calling its submit tool — once per stretch of work.
 
     The configured model server sometimes ends a run with plain text instead of the forced
     submit call (and AnswerRecoveryMiddleware can only rescue text that is valid JSON for the
     schema). The work is then lost — e.g. a reviewer that found a real problem but never
-    returned its verdict. One reminder (a message named REMINDER_NAME, not counted as the
-    user's words) asks for the submit call; if the model still doesn't comply, the run ends as before.
+    returned its verdict. A reminder (a message named REMINDER_NAME, not counted as the
+    user's words) asks for the submit call.
+
+    A turn can reach "now submit" more than once (before a review and after it, after a refused submit), so
+    another reminder is sent when the model has done real work since the last one: a tool call other than the
+    submit tool. A refused submit isn't progress, so prose → reminder → refused submit → prose ends the run
+    as before, and the reminders stay bounded by the run's tool calls.
     """
 
     def __init__(self, tool_name: str) -> None:
@@ -122,8 +127,11 @@ class SubmitReminderMiddleware(AgentMiddleware):
         last = messages[-1] if messages else None
         if not isinstance(last, AIMessage) or last.tool_calls or state.get("structured_response") is not None:
             return None
-        if any(getattr(m, "name", None) == REMINDER_NAME for m in current_turn(messages)):
-            return None  # already reminded this turn
+        turn = current_turn(messages)
+        reminded = [i for i, m in enumerate(turn) if getattr(m, "name", None) == REMINDER_NAME]
+        if reminded and not any(isinstance(m, ToolMessage) and m.name != self.tool_name
+                                for m in turn[reminded[-1] + 1:]):
+            return None  # reminded, and no work done since: don't loop
         reminder = (f"You stopped without calling `{self.tool_name}`. Your work is delivered only through "
                     f"`{self.tool_name}` — call it now with your result.")
         return {"messages": [HumanMessage(reminder, name=REMINDER_NAME)], "jump_to": "model"}

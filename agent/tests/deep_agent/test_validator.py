@@ -696,3 +696,33 @@ async def test_an_accepted_submit_ends_the_run_without_running_the_other_calls(s
     skipped = [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "r2"]
     assert skipped == [SKIPPED_ANSWERED]
     assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
+
+
+# ── reminders: one per stretch of work ───────────────────────────────────────
+
+def _reminders(state):
+    from deep_agent.context import REMINDER_NAME
+    return sum(1 for m in state["messages"] if getattr(m, "name", None) == REMINDER_NAME)
+
+
+@pytest.mark.asyncio
+async def test_an_approved_answer_written_as_text_again_gets_another_reminder(scripted_model):
+    """The live case: prose → reminder → submit refused (not reviewed) → review passes → prose again. The
+    review is real work since the first reminder, so a second reminder rescues the approved answer."""
+    main = scripted_model(_execute(), AIMessage("התשובה: 42 הזמנות"), _submit(), _review(),
+                          AIMessage("התשובה: 42 הזמנות"), _submit(call_id="s2"))
+    state = await _run(main, scripted_model(_verdict("pass")))
+    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+    assert _reminders(state) == 2
+    assert state["final_result"]["status"] == "matched"
+    assert state["final_result"]["semantic_validation"]["verdict"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_no_second_reminder_without_work_in_between(scripted_model):
+    """A refused submit isn't progress: prose → reminder → refused submit → prose ends without a loop."""
+    main = scripted_model(AIMessage("התשובה: 42"), _submit(), AIMessage("התשובה: 42"))
+    state = await _run(main, scripted_model())
+    assert _submit_results(state) == [NOT_RUN]
+    assert _reminders(state) == 1
+    assert state["final_result"]["status"] == "no_answer"
