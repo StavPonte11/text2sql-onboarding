@@ -1,9 +1,11 @@
 """
 Query results for both agents: what an LLM sees and what the user gets.
 
-SQL runs exactly as written: no LIMIT is added. Its rows are streamed from Trino; the first ones are kept
-and the rest only counted, up to ROW_COUNT_LIMIT (then the query is cancelled and the total is reported
-as "more than ROW_COUNT_LIMIT").
+SQL runs exactly as written: no LIMIT is added. Only the first rows are read from Trino (one more than
+needed, then the query is cancelled). When more rows exist, Trino counts them without sending them
+(count_sql: SELECT count(*) over the query, capped at ROW_COUNT_LIMIT + 1 rows, within ROW_COUNT_TIMEOUT_S);
+a capped count is reported as "more than ROW_COUNT_LIMIT", a count that failed or timed out as "more than"
+the rows read.
 
 - An LLM sees at most CONTEXT_MAX_ROWS rows, always with the total (context_rows / count_note).
 - The user gets up to RESULT_MAX_ROWS rows with the same total (result_view / result_table_markdown).
@@ -14,14 +16,33 @@ import re
 from decimal import Decimal
 from typing import Any
 
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 from agent.config import settings
 from core.trino import TrinoExecutionResult, execute_query_counted
 
 
+def count_sql(sql: str, limit: int) -> str | None:
+    """SQL that counts the rows `sql` returns, up to limit + 1, without returning them; None when `sql` isn't a
+    query (SHOW / DESCRIBE) or can't be parsed."""
+    try:
+        tree = sqlglot.parse_one(sql, read="trino")
+    except SqlglotError:
+        return None
+    if not isinstance(tree, (exp.Select, exp.SetOperation, exp.Subquery)):
+        return None
+    capped = exp.select(exp.Literal.number(1)).from_(tree.subquery("q")).limit(limit + 1)
+    return exp.select(exp.Count(this=exp.Star())).from_(capped.subquery("c")).sql(dialect="trino")
+
+
 def run_query(sql: str, keep_rows: int | None = None, reuse_connection: bool = False) -> TrinoExecutionResult:
-    """Run `sql` as written; keep its first rows (default: enough for both the LLM and the user), count all."""
+    """Run `sql` as written; keep its first rows (default: enough for both the LLM and the user) and count all."""
     keep = keep_rows if keep_rows is not None else max(settings.RESULT_MAX_ROWS, settings.CONTEXT_MAX_ROWS)
-    return execute_query_counted(sql, keep, settings.ROW_COUNT_LIMIT, reuse_connection=reuse_connection)
+    return execute_query_counted(sql, keep, count_sql=count_sql(sql, settings.ROW_COUNT_LIMIT),
+                                 count_limit=settings.ROW_COUNT_LIMIT, count_timeout_s=settings.ROW_COUNT_TIMEOUT_S,
+                                 reuse_connection=reuse_connection)
 
 
 def count_text(total: int, exact: bool = True) -> str:

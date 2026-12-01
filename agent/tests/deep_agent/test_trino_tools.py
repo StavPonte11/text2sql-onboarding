@@ -24,6 +24,7 @@ def limits(monkeypatch):
     monkeypatch.setattr(s, "RESULT_MAX_ROWS", 100)
     monkeypatch.setattr(s, "DISTINCT_VALUES_MAX_ROWS", 50)
     monkeypatch.setattr(s, "ROW_COUNT_LIMIT", 100_000)
+    monkeypatch.setattr(s, "ROW_COUNT_TIMEOUT_S", 15.0)
     return s
 
 
@@ -42,9 +43,11 @@ def test_forbidden_sql_never_reaches_trino(trino, sql):
 
 def test_sql_runs_as_written_and_the_model_sees_the_first_rows_and_the_total(trino, limits):
     out = _run(trino, rows_result(6000), sql="```sql\nSELECT id FROM t;\n```")
-    sql, keep, count_limit = trino.call_args.args[:3]
+    (sql, keep), kw = trino.call_args.args[:2], trino.call_args.kwargs
     assert sql == "SELECT id FROM t"                     # no LIMIT added
-    assert (keep, count_limit) == (100, 100_000)         # kept for the user's answer, counted up to the limit
+    assert keep == 100                                   # the user's answer; only keep + 1 rows are read
+    assert kw["count_sql"] == "SELECT COUNT(*) FROM (SELECT 1 FROM (SELECT id FROM t) AS q LIMIT 100001) AS c"
+    assert (kw["count_limit"], kw["count_timeout_s"]) == (100_000, 15.0)  # Trino counts, capped and time-bound
     data = out["data"]
     assert data["rows"] == [[i] for i in range(10)]      # the model sees CONTEXT_MAX_ROWS rows
     assert (data["total_rows"], data["total_rows_exact"]) == (6000, True)
@@ -56,6 +59,14 @@ def test_sql_runs_as_written_and_the_model_sees_the_first_rows_and_the_total(tri
 def test_small_results_are_shown_whole(trino, limits, n, note):
     data = _run(trino, rows_result(n), sql="SELECT id FROM t")["data"]
     assert len(data["rows"]) == n and data["total_rows"] == n and data["note"] == note
+
+
+def test_a_count_that_is_not_possible_reports_more_than_the_rows_read(trino, limits):
+    """SHOW / DESCRIBE have no count query: a long result is "more than" the rows read."""
+    data = _run(trino, rows_result(150), sql="SHOW TABLES FROM postgres.public")["data"]
+    assert trino.call_args.kwargs["count_sql"] is None
+    assert (data["total_rows"], data["total_rows_exact"]) == (100, False)
+    assert data["note"] == "More than 100 rows in total; showing the first 10."
 
 
 def test_counting_stops_at_the_limit(trino, limits, monkeypatch):
@@ -80,10 +91,11 @@ def test_tools_take_no_row_count_argument():
 def test_limit_defaults(monkeypatch):
     from agent.config import AgentSettings
 
-    for name in ("CONTEXT_MAX_ROWS", "RESULT_MAX_ROWS", "DISTINCT_VALUES_MAX_ROWS", "ROW_COUNT_LIMIT"):
+    for name in ("CONTEXT_MAX_ROWS", "RESULT_MAX_ROWS", "DISTINCT_VALUES_MAX_ROWS", "ROW_COUNT_LIMIT", "ROW_COUNT_TIMEOUT_S"):
         monkeypatch.delenv(name, raising=False)
     s = AgentSettings(_env_file=None)
-    assert (s.CONTEXT_MAX_ROWS, s.RESULT_MAX_ROWS, s.DISTINCT_VALUES_MAX_ROWS, s.ROW_COUNT_LIMIT) == (10, 100, 50, 100_000)
+    assert (s.CONTEXT_MAX_ROWS, s.RESULT_MAX_ROWS, s.DISTINCT_VALUES_MAX_ROWS, s.ROW_COUNT_LIMIT,
+            s.ROW_COUNT_TIMEOUT_S) == (10, 100, 50, 100_000, 15.0)
 
 
 def test_trino_error_is_reported(trino):

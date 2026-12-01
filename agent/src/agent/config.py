@@ -45,11 +45,12 @@ class AgentSettings(BaseSettings):
     JEEN_METADATA_PROFILE_TIMEOUT: float = 30.0  # Per-MCP-call timeout (seconds)
 
     # ── Query results (both agents, see agent/utils/query_result.py) ───────────
-    # SQL runs exactly as written (no LIMIT is added); its rows are streamed and counted.
+    # SQL runs exactly as written (no LIMIT is added); the first rows are read, a bigger result is counted by Trino.
     CONTEXT_MAX_ROWS: int = Field(default=10, gt=0)  # rows of a query result an LLM sees, with the total count
     RESULT_MAX_ROWS: int = Field(default=100, gt=0)  # rows of the final result returned to the user
     DISTINCT_VALUES_MAX_ROWS: int = Field(default=50, gt=0)  # deep agent get_column_distinct_values
-    ROW_COUNT_LIMIT: int = Field(default=100_000, gt=0)  # counting stops (query cancelled) after this many rows
+    ROW_COUNT_LIMIT: int = Field(default=100_000, gt=0)  # a bigger result is reported as "more than" this
+    ROW_COUNT_TIMEOUT_S: float = Field(default=15.0, gt=0)  # Trino time limit for counting a big result's rows
 
     # ── Deep Agent ────────────────────────────────────────────────────────────
     DEEP_AGENT_SKILLS_DIR: str | None = None  # Override packaged skills dir (<dir>/<name>/SKILL.md)

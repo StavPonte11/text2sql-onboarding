@@ -625,7 +625,7 @@ async def test_submitting_without_a_limit_that_cut_nothing_is_accepted_with_its_
 async def test_a_limit_that_cut_rows_needs_the_sql_run_as_submitted(scripted_model):
     """LIMIT 10 returned 10 rows (maybe cut): submitting the SQL without it is refused with the reason; the agent
     runs it as written, has it reviewed, and the user gets that run's rows."""
-    def trino(sql, keep_rows, count_limit, reuse_connection=False):
+    def trino(sql, keep_rows, count_sql=None, count_limit=None, count_timeout_s=None, reuse_connection=False):
         n = 10 if sql.endswith("LIMIT 10") else 40
         return TrinoExecutionResult(success=True, rows=[[i] for i in range(n)], columns=["n"], row_count=n,
                                     total_rows=n, query_id=f"q{next(_ids)}")
@@ -754,3 +754,28 @@ async def test_submit_alone_and_the_limit_rule_are_the_same_in_both_modes(script
     assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
     assert [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"] == [SKIPPED_WITH_SUBMIT]
     assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
+
+
+@pytest.mark.asyncio
+async def test_calls_answered_not_run_are_not_work_for_another_reminder(scripted_model):
+    """After a reminder, a refused submit sent with another call (answered "not run") is no progress: prose
+    then ends the run instead of earning another reminder (no reminder loop)."""
+    main = scripted_model(AIMessage("התשובה: 42"), _together(_execute(), _submit()), AIMessage("התשובה: 42"))
+    state = await _run(main, scripted_model(), mode="off", thread="noloop")
+    assert _submit_results(state) == [NOT_RUN]
+    assert _reminders(state) == 1 and state["final_result"]["status"] == "no_answer"
+
+
+def test_a_non_integer_limit_is_not_comparable():
+    from deep_agent.answer.verification import answers_with, split_limit
+
+    assert split_limit("SELECT a FROM t LIMIT 1.5")[0] is None
+    assert not answers_with("SELECT a FROM t LIMIT 1.5", _record("SELECT a FROM t", 3))
+
+
+@pytest.mark.asyncio
+async def test_the_answer_shows_the_sql_the_model_submitted(scripted_model):
+    """A LIMIT that cut nothing: the rows come from the run, the SQL shown is the one submitted and reviewed."""
+    main = scripted_model(_execute(SQL), _review(f"{SQL} LIMIT 50"), _submit(f"{SQL} LIMIT 50"))
+    state = await _run(main, scripted_model(_verdict("pass")))
+    assert state["final_result"]["status"] == "matched" and state["final_result"]["sql"] == f"{SQL} LIMIT 50"

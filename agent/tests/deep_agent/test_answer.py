@@ -49,7 +49,7 @@ async def test_answer_is_bound_to_the_executed_query(policy_model):
 
     final = result["final_result"]
     assert final["status"] == "matched" and final["executed"] is True
-    assert final["sql"] == EXECUTED                     # the executed text, no trailing ';'
+    assert final["sql"] == RESTATED.rstrip(";")         # the SQL the model submitted (cleaned); rows of the run
     assert final["result"]["rows"] == [[466]]           # rows from Trino, not model text
     assert final["answer"]["confidence"] == "high"
     assert trino.call_count == 1                        # the final SQL is not run again

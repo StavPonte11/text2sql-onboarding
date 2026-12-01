@@ -7,64 +7,109 @@ from core.trino import TrinoExecutionResult
 from agent.utils.query_result import count_note, count_text, result_table_markdown, result_view
 
 
-class FakeCursor:
-    """A Trino DBAPI cursor over n rows, served in pages like the real one."""
+class FakeDB:
+    """Trino behind get_trino_connection: a data query over n rows (served in pages like the real cursor) and
+    the count query, which answers `count`, or raises `count_error`."""
 
-    def __init__(self, n_rows: int):
-        self._rows = [(i, f"r{i}") for i in range(n_rows)]
-        self._pos = 0
-        self.fetched = 0
+    def __init__(self, n_rows: int, count: int | None = None, count_error: Exception | None = None,
+                 cancel_error: Exception | None = None):
+        self.n_rows, self.count, self.count_error, self.cancel_error = n_rows, count, count_error, cancel_error
+        self.read = 0
         self.cancelled = False
-        self.description = [("id",), ("name",)]
-        self.query_id = "q-1"
+        self.count_sql = None
+        self.count_props = None
 
-    def execute(self, sql):
-        self.sql = sql
+    def connect(self, catalog=None, schema=None, session_properties=None):
+        db = self
 
-    def fetchmany(self, size):
-        batch = self._rows[self._pos:self._pos + size]
-        self._pos += len(batch)
-        self.fetched += len(batch)
-        return batch
+        class Cursor:
+            description = [("id",), ("name",)]
+            query_id = "q-1"
 
-    def cancel(self):
-        self.cancelled = True
+            def execute(self, sql):
+                self.sql = sql
+                self.is_count = sql.startswith("SELECT COUNT")
+                if self.is_count:
+                    db.count_sql, db.count_props = sql, session_properties
+                    if db.count_error:
+                        raise db.count_error
+                self._rows = [[db.count]] if self.is_count else [(i, f"r{i}") for i in range(db.n_rows)]
+                self._pos = 0
 
-    def close(self):
-        pass
+            def fetchmany(self, size):
+                batch = self._rows[self._pos:self._pos + size]
+                self._pos += len(batch)
+                db.read += 0 if self.is_count else len(batch)
+                return batch
+
+            def fetchall(self):
+                return self.fetchmany(len(self._rows))
+
+            def cancel(self):
+                db.cancelled = True
+                if db.cancel_error:
+                    raise db.cancel_error
+
+            def close(self):
+                pass
+
+        return type("Conn", (), {"cursor": lambda self: Cursor(), "close": lambda self: None})()
 
 
-def _run(n_rows: int, keep: int, count_limit: int) -> tuple[TrinoExecutionResult, FakeCursor]:
-    cursor = FakeCursor(n_rows)
-    conn = type("Conn", (), {"cursor": lambda self: cursor, "close": lambda self: None})()
+COUNT_SQL = "SELECT COUNT(*) FROM (SELECT 1 FROM (SELECT * FROM t) AS q LIMIT 100001) AS c"
+
+
+def _run(db: FakeDB, keep: int, count_sql: str | None = COUNT_SQL, count_limit: int = 100_000) -> TrinoExecutionResult:
     with patch.object(core_trino.settings, "TRINO_ENABLED", True), \
-         patch.object(core_trino, "get_trino_connection", return_value=conn):
-        return core_trino.execute_query_counted("SELECT * FROM t", keep, count_limit), cursor
+         patch.object(core_trino, "get_trino_connection", side_effect=db.connect):
+        return core_trino.execute_query_counted("SELECT * FROM t", keep, count_sql=count_sql, count_limit=count_limit,
+                                                count_timeout_s=15)
 
 
-def test_keeps_the_first_rows_and_counts_all():
-    res, cursor = _run(6000, keep=100, count_limit=100_000)
-    assert res.success and cursor.sql == "SELECT * FROM t"
+def test_a_small_result_is_read_whole_and_not_counted():
+    db = FakeDB(100)
+    res = _run(db, keep=100)
+    assert res.rows == [[i, f"r{i}"] for i in range(100)] and res.columns == ["id", "name"]
+    assert (res.total_rows, res.total_rows_exact) == (100, True)
+    assert not db.cancelled and db.count_sql is None
+
+
+def test_a_big_result_reads_one_extra_row_then_trino_counts_it():
+    db = FakeDB(6000, count=6000)
+    res = _run(db, keep=100)
+    assert db.read == 101 and db.cancelled                    # rows beyond keep + 1 are never read
+    assert db.count_sql == COUNT_SQL and db.count_props == {"query_max_run_time": "15s"}
     assert res.rows == [[i, f"r{i}"] for i in range(100)]
     assert (res.total_rows, res.total_rows_exact) == (6000, True)
-    assert res.columns == ["id", "name"] and not cursor.cancelled
 
 
-def test_counting_stops_and_the_query_is_cancelled_past_the_limit():
-    res, cursor = _run(50_000, keep=10, count_limit=2_500)
-    assert (res.total_rows, res.total_rows_exact) == (2_500, False)
-    assert cursor.cancelled and cursor.fetched < 50_000   # didn't read the whole result
-    assert len(res.rows) == 10
+def test_rows_kept_across_pages():
+    db = FakeDB(3000, count=3000)
+    res = _run(db, keep=1500)
+    assert len(res.rows) == 1500 and res.rows[-1] == [1499, "r1499"] and res.total_rows == 3000
 
 
-def test_a_result_exactly_at_the_limit_is_exact():
-    res, cursor = _run(2_500, keep=10, count_limit=2_500)
-    assert (res.total_rows, res.total_rows_exact) == (2_500, True) and not cursor.cancelled
+def test_a_count_above_the_cap_is_more_than_the_cap():
+    res = _run(FakeDB(200_000, count=100_001), keep=100)
+    assert (res.total_rows, res.total_rows_exact) == (100_000, False)
 
 
-def test_count_limit_is_never_below_the_rows_kept():
-    res, _ = _run(30, keep=20, count_limit=5)
-    assert len(res.rows) == 20 and res.total_rows == 20 and not res.total_rows_exact
+def test_a_count_that_fails_or_times_out_is_more_than_the_rows_read():
+    timeout = RuntimeError("EXCEEDED_TIME_LIMIT: Query exceeded maximum time limit of 15.00s")
+    res = _run(FakeDB(6000, count_error=timeout), keep=100)
+    assert res.success and len(res.rows) == 100
+    assert (res.total_rows, res.total_rows_exact) == (100, False)
+
+
+def test_without_a_count_query_a_big_result_is_more_than_the_rows_read():
+    db = FakeDB(6000)
+    res = _run(db, keep=100, count_sql=None)
+    assert db.count_sql is None and (res.total_rows, res.total_rows_exact) == (100, False)
+
+
+def test_a_failed_cancel_still_returns_the_rows():
+    res = _run(FakeDB(6000, count=6000, cancel_error=RuntimeError("cancel failed")), keep=100)
+    assert res.success and len(res.rows) == 100 and res.total_rows == 6000
 
 
 @pytest.mark.parametrize("shown, total, exact, note", [
@@ -157,5 +202,6 @@ async def test_structured_run_that_raises_is_a_reply_without_an_answer():
         result, failure = await mcp_server._invoke_graph({"user_query": "q"}, {"configurable": {"thread_id": "t"}})
     assert result is None and isinstance(failure, RuntimeError)
     out = json.loads(mcp_server.failed_response("t", failure))
-    assert out["status"] == "completed" and out["is_unanswerable"] is True and "error" not in out
+    assert out["status"] == "completed" and out["is_unanswerable"] is False  # a failed run, not an unanswerable question
+    assert out["error"] == "שגיאה בהרצת הסוכן (RuntimeError: Error code: 500)"  # callers see why (e.g. retry a 429)
     assert out["summary"] == "⚠️ לא התקבלה תשובה: שגיאה בהרצת הסוכן (RuntimeError: Error code: 500)"

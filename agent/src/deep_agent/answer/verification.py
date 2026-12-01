@@ -69,7 +69,10 @@ def split_limit(sql: str | None) -> tuple[str | None, Any]:
     if count is not None:
         if not (isinstance(count, exp.Literal) and not count.is_string):
             return None, _NO_LIMIT
-        rows = int(count.this)
+        try:
+            rows = int(count.this)
+        except ValueError:  # e.g. LIMIT 1.5
+            return None, _NO_LIMIT
     body = tree.copy()
     body.set("limit", None)
     return body.sql(dialect="trino", comments=False), rows
@@ -130,7 +133,8 @@ def verify_answer(answer: Any, executed: list[dict[str, Any]]) -> dict[str, Any]
     if record is None:
         return {**base, "status": "not_executed", "executed": False, "sql": clean_sql(answer.sql), "result": None,
                 "error": "the submitted SQL did not run in this turn"}
-    return {**base, "status": "matched", "executed": True, "sql": record["submitted_sql"], "result": _result_view(record)}
+    # The SQL the model submitted (and the reviewer approved), with the rows of the run that returns them
+    return {**base, "status": "matched", "executed": True, "sql": clean_sql(answer.sql), "result": _result_view(record)}
 
 
 _VERDICTS = {"pass": "passed", "fail": "failed", "disputed": "disputed"}

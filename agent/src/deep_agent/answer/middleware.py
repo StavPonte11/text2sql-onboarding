@@ -113,7 +113,8 @@ class SubmitReminderMiddleware(AgentMiddleware):
 
     A turn can reach "now submit" more than once (before a review and after it, after a refused submit), so
     another reminder is sent when the model has done real work since the last one: a tool call other than the
-    submit tool. A refused submit isn't progress, so prose → reminder → refused submit → prose ends the run
+    submit tool that ran (a call sent with submit_answer is answered "not run" and isn't work either). A refused
+    submit isn't progress, so prose → reminder → refused submit → prose ends the run
     as before, and the reminders stay bounded by the run's tool calls.
     """
 
@@ -130,6 +131,7 @@ class SubmitReminderMiddleware(AgentMiddleware):
         turn = current_turn(messages)
         reminded = [i for i, m in enumerate(turn) if getattr(m, "name", None) == REMINDER_NAME]
         if reminded and not any(isinstance(m, ToolMessage) and m.name != self.tool_name
+                                and m.text not in (SKIPPED_WITH_SUBMIT, SKIPPED_ANSWERED)  # not run: no work
                                 for m in turn[reminded[-1] + 1:]):
             return None  # reminded, and no work done since: don't loop
         reminder = (f"You stopped without calling `{self.tool_name}`. Your work is delivered only through "

@@ -427,7 +427,9 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
 
         if esca_write_enabled:
             try:
-                payload_data = {"columns": inline_result_columns, "rows": inline_result_rows}
+                # The first RESULT_MAX_ROWS rows, with the result's total (not the whole result)
+                payload_data = {"columns": inline_result_columns, "rows": inline_result_rows,
+                                "total_rows": final["total_rows"], "total_rows_exact": final["total_rows_exact"]}
                 payload = json.dumps(payload_data, default=json_serial).encode()
                 async with get_esca_client() as client:
                     res = await client.save_data(payload)

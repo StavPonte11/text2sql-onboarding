@@ -25,7 +25,7 @@ async def get_esca_preview(esca_id: str, limit: int | None = None) -> str:
 
             columns = data.get("columns", [])
             rows = data.get("rows", [])
-            total_rows = len(rows)
+            total_rows = data.get("total_rows", len(rows))  # the stored rows are the first ones only
 
             # Take a slice of the rows to avoid context overload if limit is provided
             preview_rows = rows[:limit] if limit is not None else rows

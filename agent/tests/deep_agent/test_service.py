@@ -268,5 +268,12 @@ async def test_a_run_that_raises_is_a_reply_without_an_answer(published):
             return SimpleNamespace(values={})
 
     r = await run_deep_chat(connection_id=89, query="q", thread_id="deep-fail", agent=Failing())
-    assert r["status"] == "completed" and r["verification"] == "no_answer" and r["is_unanswerable"] is True
+    assert r["status"] == "completed" and r["verification"] == "no_answer"
+    assert r["is_unanswerable"] is False                     # a failed run, not an unanswerable question
+    assert r["error"].startswith("שגיאה בהרצת הסוכן (RuntimeError: Error code: 500")  # callers see why (e.g. retry a 429)
     assert "שגיאה בהרצת הסוכן (RuntimeError: Error code: 500" in r["summary"]
+
+
+def test_a_no_answer_without_a_failure_has_no_error():
+    r = to_response("t", {"status": "no_answer", "answer": None}, None, [])
+    assert r["is_unanswerable"] is True and "error" not in r

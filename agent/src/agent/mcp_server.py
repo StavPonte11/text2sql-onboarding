@@ -64,15 +64,18 @@ async def _invoke_graph(graph_input, config: dict) -> tuple[dict | None, Excepti
 
 
 def failed_response(thread_id: str, exc: Exception) -> str:
-    """A run that raised, as a normal reply with no answer and the reason (instead of a tool error / HTTP 502)."""
+    """A run that raised: `error` says why (callers retry e.g. a rate limit), and it isn't "unanswerable" — the
+    question may be fine. The backend shows `error` as the request's error (HTTP 400) instead of a bare 502."""
+    reason = run_failure(exc)
     return json.dumps({
         "thread_id": thread_id,
         "status": "completed",
-        "summary": f"⚠️ לא התקבלה תשובה: {run_failure(exc)}",
+        "error": reason,
+        "summary": f"⚠️ לא התקבלה תשובה: {reason}",
         "sql_query": None,
         "result": None,
         "execution_path": [],
-        "is_unanswerable": True,
+        "is_unanswerable": False,
     })
 
 

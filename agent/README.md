@@ -117,17 +117,23 @@ The guard is an application-level control. The Trino principal used by the agent
 
 ### Query results and row limits (both agents)
 
-SQL runs exactly as written. `agent/utils/query_result.py` streams its rows from Trino, keeps the first ones and
-counts the rest, so an LLM always learns the real size of a result ("6,000 rows in total; showing the first 10"):
+SQL runs exactly as written (`agent/utils/query_result.py`). Only the first rows are read: one more than needed,
+then the query is cancelled. When more rows exist, Trino counts them without sending them (`SELECT count(*)` over the
+query, capped and time-limited), so an LLM always learns the real size of a result ("6,000 rows in total; showing
+the first 10"):
 
 | Setting | Default | |
 |---|---|---|
 | `CONTEXT_MAX_ROWS` | `10` | rows of a query result any LLM sees: deep agent tool results and reviewer, structured refiner and finalizer |
 | `RESULT_MAX_ROWS` | `100` | rows of the final result returned to the user (`result` in the response, and the table in `summary`) |
 | `DISTINCT_VALUES_MAX_ROWS` | `50` | values shown by the deep agent's `get_column_distinct_values` |
-| `ROW_COUNT_LIMIT` | `100000` | counting stops here and the query is cancelled; the total is then reported as "more than 100,000" (`total_rows_exact: false`) |
+| `ROW_COUNT_LIMIT` | `100000` | a bigger result is reported as "more than 100,000" (`total_rows_exact: false`) |
+| `ROW_COUNT_TIMEOUT_S` | `15` | Trino's time limit for that count (`query_max_run_time`); a count that fails or times out is reported as "more than" the rows read |
 
 `get_sample_rows` reads `CONTEXT_MAX_ROWS` rows of a table and doesn't count the table.
+
+A run that raises (e.g. the model server answers 500) returns `error` with the reason and `is_unanswerable: false`
+(both agents), so callers can tell a failure from an unanswerable question; the backend shows it as the request's error.
 
 ### Tracing (deep agent)
 

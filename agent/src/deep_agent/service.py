@@ -197,7 +197,9 @@ def to_response(thread_id: str, final_result: dict[str, Any], trace_id: str | No
         "sql_query": final_result.get("sql"),
         "sql_explanation": answer.get("explanation_he"),
         "result": final_result.get("result"),  # up to RESULT_MAX_ROWS rows + total_rows (agent.utils.query_result)
-        "is_unanswerable": status in UNANSWERED,
+        # A run that raised isn't "unanswerable": `error` says why (callers retry e.g. a rate limit)
+        "is_unanswerable": status in UNANSWERED and not final_result.get("failed"),
+        **({"error": final_result.get("error")} if final_result.get("failed") else {}),
     }
 
 
@@ -251,8 +253,11 @@ async def run_deep_chat(
                         "error": f"stopped after {timeout_s:g}s: the caller does not wait longer"}
     except Exception as exc:  # e.g. the model server answered 500: a reply that says so, not an error page
         logger.exception("deep agent run %s failed", thread_id)
-        state = (await agent.aget_state(config)).values
-        final_result = {"status": "no_answer", "executed": False, "error": run_failure(exc)}
+        try:
+            state = (await agent.aget_state(config)).values
+        except Exception:  # the checkpointer may be what failed: report the original error anyway
+            state = {}
+        final_result = {"status": "no_answer", "executed": False, "error": run_failure(exc), "failed": True}
 
     await publish_node_event(thread_id, "deep:answer", "completed")
     execution_path = list(publisher.execution_path)
