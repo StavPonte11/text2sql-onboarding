@@ -10,8 +10,8 @@ New endpoints:
   System:      GET /evaluations/system-health
 """
 
-import asyncio
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -374,6 +374,25 @@ def _time_shift(values: list[str] | None) -> list[str] | None:
         raise HTTPException(status_code=400, detail=f"Time shift: {exc}") from exc
 
 
+def _jeen_unreachable(
+    conn_id: int, conn_name: str | None, error: Exception
+) -> HTTPException:
+    """
+    The run can't start: Jeen metadata couldn't be read. Not "no golden
+    questions": evaluating on another set (e.g. the knowledge pairs) instead
+    would replace the golden questions without anyone noticing.
+    """
+    reason = str(error) or type(error).__name__
+    return HTTPException(
+        status_code=502,
+        detail=(
+            f"Could not read the golden questions of Connection {conn_id} "
+            f"({conn_name or 'selected'}) from Jeen metadata: {reason[:300]}. "
+            "Nothing was run; try again when Jeen is reachable."
+        ),
+    )
+
+
 def _is_run_cancelled(run_id: str) -> bool:
     with Session(engine) as session:
         run = session.get(EvalRun, run_id)
@@ -390,11 +409,35 @@ def _save_job_state(run: EvalRun, job: dict, session: Session) -> None:
         session.commit()
 
 
+# One Langfuse dataset sync at a time per dataset (in this process):
+# sync_dataset reads, compares and writes the dataset's items without a lock, so
+# two runs syncing the same dataset at once could duplicate or delete items
+_dataset_sync_locks: dict[str, threading.Lock] = {}
+_dataset_sync_locks_guard = threading.Lock()
+
+
+def _sync_dataset(dataset_name: str, payload: list[dict]) -> None:
+    """
+    Make the Langfuse dataset hold exactly these questions. It runs in the run's
+    background task, not in the request: syncing hundreds of questions takes
+    minutes (Langfuse limits its API), and the request returns at once. A failed
+    sync is logged; the run goes on with the dataset as it is.
+    """
+    with _dataset_sync_locks_guard:
+        lock = _dataset_sync_locks.setdefault(dataset_name, threading.Lock())
+    with lock:
+        try:
+            langfuse_client.sync_dataset(dataset_name, payload)
+        except Exception as e:
+            logger.warning(f"[Eval] Dataset sync failed for '{dataset_name}': {e}")
+
+
 def _run_dataset_pipeline(
     dataset_name: str,
     run_id: str,
     connection_id: int | None = None,
     question_ids: list[str] | None = None,
+    sync_payload: list[dict] | None = None,
 ):
     with Session(engine) as session:
         run = session.get(EvalRun, run_id)
@@ -406,6 +449,15 @@ def _run_dataset_pipeline(
                 f"[Eval] Run {run_id} was already cancelled before dataset pipeline started."
             )
             return
+
+        if sync_payload:
+            _sync_dataset(dataset_name, sync_payload)
+            session.refresh(run)
+            if run.status == EvalStatus.cancelled:
+                logger.info(
+                    f"[Eval] Run {run_id} was cancelled while its dataset synced."
+                )
+                return
 
         if connection_id is None and run.connection_id is not None:
             connection_id = run.connection_id
@@ -583,6 +635,7 @@ async def trigger_dataset_run(
             logger.warning(
                 f"[Eval] Failed to fetch golden questions from Jeen for connection {conn_id}: {e}"
             )
+            raise _jeen_unreachable(conn_id, conn_name, e) from e
 
         if not jeen_pairs:
             raise HTTPException(
@@ -665,18 +718,6 @@ async def trigger_dataset_run(
         else dataset_name
     )
 
-    if all_questions_payload and langfuse_client.enabled:
-        try:
-            # In a thread: syncing many questions takes minutes (Langfuse limits
-            # its API), and run on the event loop it froze the whole backend
-            await asyncio.to_thread(
-                langfuse_client.sync_dataset,
-                actual_dataset_to_run,
-                all_questions_payload,
-            )
-        except Exception as e:
-            logger.warning(f"[Eval] Dataset sync failed: {e}")
-
     # 2. Create the run record
     run = EvalRun(
         table_id=None,
@@ -697,8 +738,15 @@ async def trigger_dataset_run(
     session.refresh(run)
 
     # 3. Queue the task
+    # The Langfuse sync runs in the task too: see _sync_dataset
     background_tasks.add_task(
-        _run_dataset_pipeline, actual_dataset_to_run, run.id, conn_id
+        _run_dataset_pipeline,
+        actual_dataset_to_run,
+        run.id,
+        conn_id,
+        sync_payload=all_questions_payload
+        if all_questions_payload and langfuse_client.enabled
+        else None,
     )
 
     display_title = (
@@ -814,6 +862,7 @@ async def trigger_connection_run(
         logger.warning(
             f"[Eval] Failed to fetch golden questions from Jeen for connection {conn_id}: {e}"
         )
+        raise _jeen_unreachable(conn_id, conn_name, e) from e
 
     if not questions:
         raise HTTPException(
@@ -853,8 +902,10 @@ async def trigger_connection_run(
             )
     question_ids = [q.id for q in selected] if (selected_tags or chosen_ids) else None
 
-    # 2. Sync to Langfuse dataset if available. The dataset always holds all of
-    # the connection's questions; a tag-filtered run picks some by id.
+    # 2. The Langfuse dataset to sync (in the background task, see _sync_dataset).
+    # It always holds all of the connection's questions; a tag-filtered run picks
+    # some by id.
+    payload: list[dict] | None = None
     if questions and langfuse_client.enabled:
         payload = [
             {
@@ -872,13 +923,6 @@ async def trigger_connection_run(
             }
             for q in questions
         ]
-        try:
-            # In a thread, not on the event loop: see trigger_dataset_run
-            await asyncio.to_thread(langfuse_client.sync_dataset, ds_name, payload)
-        except Exception as e:
-            logger.warning(
-                f"[Eval] Connection dataset sync failed for '{ds_name}': {e}"
-            )
 
     # 3. Create run record
     run = EvalRun(
@@ -903,7 +947,12 @@ async def trigger_connection_run(
 
     # 4. Queue background evaluation pipeline
     background_tasks.add_task(
-        _run_dataset_pipeline, ds_name, run.id, conn_id, question_ids
+        _run_dataset_pipeline,
+        ds_name,
+        run.id,
+        conn_id,
+        question_ids,
+        sync_payload=payload,
     )
 
     display_title = (

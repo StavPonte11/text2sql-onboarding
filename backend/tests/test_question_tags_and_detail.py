@@ -130,12 +130,31 @@ async def test_pairs_survive_a_knowledge_questions_failure():
     assert result == [{"question": "a?", "tags": []}]
 
 
+def _refused(status: int) -> BaseException:
+    """How the MCP client fails to open an endpoint that Jeen answers with `status`."""
+    import httpx
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+
+    if status == 404:  # the client turns a 404 on initialize into this
+        return McpError(ErrorData(code=32600, message="Session terminated"))
+    request = httpx.Request("POST", "http://jeen/api/mcp/prompt-lab")
+    error = httpx.HTTPStatusError(
+        f"{status}", request=request, response=httpx.Response(status, request=request)
+    )
+    return ExceptionGroup("unhandled errors in a TaskGroup", [error])
+
+
 def _jeen_session(
-    *answers, tools=("list_prompt_tests", "get_sql_pairs"), unreachable=()
+    *answers,
+    tools=("list_prompt_tests", "get_sql_pairs"),
+    unreachable=(),
+    failure: BaseException | None = None,
 ):
     """
     A fake Jeen MCP session whose call_tool gives each answer in turn. Opening
-    a URL ending in one of `unreachable` fails; session.urls lists those opened.
+    a URL ending in one of `unreachable` fails with `failure` (default: Jeen
+    answers 403); session.urls lists those opened.
     """
     import json
     from contextlib import asynccontextmanager
@@ -159,7 +178,7 @@ def _jeen_session(
     async def session(url=None):
         session.urls.append(url)
         if url and url.endswith(tuple(unreachable)):
-            raise RuntimeError(f"{url}: 403 Forbidden")
+            raise failure if failure is not None else _refused(403)
         yield SimpleNamespace(call_tool=call_tool, list_tools=list_tools)
 
     session.urls = []
@@ -1152,20 +1171,9 @@ async def test_without_the_prompt_lab_endpoint_the_main_one_is_used():
     assert [name for name, _ in calls] == ["list_prompt_tests"]
 
 
-def _loop_running() -> bool:
-    import asyncio
-
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
-
-
-def test_launching_a_run_syncs_langfuse_off_the_event_loop(client):
-    """The sync takes minutes for hundreds of questions; on the event loop it
-    froze every other request until it finished."""
-    on_loop = []
+def test_launching_a_run_doesnt_sync_langfuse_in_the_request(client):
+    """The sync takes minutes for hundreds of questions: it runs in the run's
+    background task (both kinds of run), so the request returns at once."""
     with (
         patch(
             f"{ORCH}.fetch_jeen_sql_pairs_with_tags",
@@ -1173,10 +1181,9 @@ def test_launching_a_run_syncs_langfuse_off_the_event_loop(client):
         ),
         patch(f"{ORCH}.fetch_jeen_sql_pairs", AsyncMock(return_value=_pairs([], []))),
         patch(f"{ORCH}.langfuse_client") as langfuse,
-        patch(f"{ORCH}._run_dataset_pipeline"),
+        patch(f"{ORCH}._run_dataset_pipeline") as pipeline,
     ):
         langfuse.enabled = True
-        langfuse.sync_dataset.side_effect = lambda *_: on_loop.append(_loop_running())
         connection = client.post(
             "/api/evaluations/run-connection",
             params={"connection_id": next(_next_connection)},
@@ -1189,5 +1196,204 @@ def test_launching_a_run_syncs_langfuse_off_the_event_loop(client):
             },
         )
     assert (connection.status_code, dataset.status_code) == (202, 202)
+    langfuse.sync_dataset.assert_not_called()
     # the connection run, then the production dataset run
-    assert on_loop == [False, False]
+    assert [len(c.kwargs["sync_payload"]) for c in pipeline.call_args_list] == [2, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_a_refused_prompt_lab_endpoint_falls_back_to_the_main_one(status):
+    """Jeen says this key may not use prompt-lab (401/403) or it has none (404)."""
+    session, _ = _jeen_session(
+        {"tests": [_test(5)], "next_offset": None},
+        unreachable=("/prompt-lab",),
+        failure=_refused(status),
+    )
+    with patch("app.services.jeen_metadata.get_jeen_mcp_session", session):
+        pairs = await fetch_jeen_sql_pairs(7)
+    assert session.urls[1] is None
+    assert [p["prompt_test_id"] for p in pairs] == [5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "connect",
+        "timeout",
+        "server error",
+    ],
+)
+async def test_an_unreachable_prompt_lab_endpoint_fails_instead_of_falling_back(
+    failure,
+):
+    """A network failure must not quietly swap the golden questions for the
+    knowledge pairs (the agent's own few-shot examples)."""
+    import httpx
+
+    request = httpx.Request("POST", "http://jeen/api/mcp/prompt-lab")
+    error = {
+        "connect": httpx.ConnectError("Name or service not known", request=request),
+        "timeout": httpx.ReadTimeout("timed out", request=request),
+        "server error": httpx.HTTPStatusError(
+            "502", request=request, response=httpx.Response(502, request=request)
+        ),
+    }[failure]
+    session, calls = _jeen_session(
+        {"sql_pairs": [{"question": "k?"}]},
+        tools=("get_sql_pairs",),
+        unreachable=("/prompt-lab",),
+        failure=ExceptionGroup("unhandled errors in a TaskGroup", [error]),
+    )
+    with (
+        patch("app.services.jeen_metadata.get_jeen_mcp_session", session),
+        pytest.raises(ExceptionGroup),
+    ):
+        await fetch_jeen_sql_pairs(7)
+    assert session.urls == [session.urls[0]]  # the main endpoint was never asked
+    assert calls == []
+
+
+def test_the_dataset_sync_runs_in_the_background_task_not_the_request(client):
+    """The request returns at once; the run's task syncs before it evaluates."""
+    with (
+        patch(
+            f"{ORCH}.fetch_jeen_sql_pairs_with_tags",
+            AsyncMock(return_value=_pairs([], [])),
+        ),
+        patch(f"{ORCH}.langfuse_client") as langfuse,
+        patch(f"{ORCH}._run_dataset_pipeline") as pipeline,
+    ):
+        langfuse.enabled = True
+        response = client.post(
+            "/api/evaluations/run-connection",
+            params={"connection_id": next(_next_connection)},
+        )
+    assert response.status_code == 202
+    langfuse.sync_dataset.assert_not_called()
+    payload = pipeline.call_args.kwargs["sync_payload"]
+    assert [q["question_text"] for q in payload] == ["q0?", "q1?"]
+
+
+def test_syncs_of_one_dataset_run_one_at_a_time():
+    import threading
+    import time
+
+    from app.routers.orchestration import _sync_dataset
+
+    active, overlaps = [], []
+    guard = threading.Lock()
+
+    def slow_sync(name, payload):
+        with guard:
+            active.append(name)
+            if active.count(name) > 1:
+                overlaps.append(name)
+        time.sleep(0.05)
+        with guard:
+            active.remove(name)
+
+    with patch(f"{ORCH}.langfuse_client") as langfuse:
+        langfuse.sync_dataset.side_effect = slow_sync
+        threads = [
+            threading.Thread(target=_sync_dataset, args=(name, [{}]))
+            for name in ("ds-a", "ds-a", "ds-a", "ds-b")
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert overlaps == []
+    assert langfuse.sync_dataset.call_count == 4
+
+
+def _connection_run(db_session):
+    run = EvalRun(
+        table_id=None,
+        total_questions=1,
+        triggered_by="user",
+        connection_id=next(_next_connection),
+        dataset_id="text2sql_connection_x",
+        status=EvalStatus.running,
+    )
+    db_session.add(run)
+    db_session.commit()
+    db_session.refresh(run)
+    return run
+
+
+def test_the_pipeline_syncs_the_dataset_before_it_evaluates(db_session, test_engine):
+    from app.routers.orchestration import _run_dataset_pipeline
+
+    run = _connection_run(db_session)
+    order = []
+    with (
+        patch(f"{ORCH}.engine", test_engine),
+        patch(f"{ORCH}.langfuse_client") as langfuse,
+        patch(
+            f"{ORCH}._call_run_new_evaluation",
+            side_effect=lambda *a, **k: (
+                order.append("evaluate") or (_ for _ in ()).throw(RuntimeError("stop"))
+            ),
+        ),
+    ):
+        langfuse.sync_dataset.side_effect = lambda *a: order.append("sync")
+        _run_dataset_pipeline("ds", run.id, sync_payload=[{"question_id": "q"}])
+    assert order == ["sync", "evaluate"]
+
+
+def test_a_run_stopped_while_its_dataset_syncs_is_not_evaluated(
+    db_session, test_engine
+):
+    from sqlmodel import Session as DbSession
+
+    from app.routers.orchestration import _run_dataset_pipeline
+
+    run = _connection_run(db_session)
+
+    def stop_meanwhile(*_):
+        with DbSession(test_engine) as other:
+            stopped = other.get(EvalRun, run.id)
+            stopped.status = EvalStatus.cancelled
+            other.add(stopped)
+            other.commit()
+
+    with (
+        patch(f"{ORCH}.engine", test_engine),
+        patch(f"{ORCH}.langfuse_client") as langfuse,
+        patch(f"{ORCH}._call_run_new_evaluation") as evaluate,
+    ):
+        langfuse.sync_dataset.side_effect = stop_meanwhile
+        _run_dataset_pipeline("ds", run.id, sync_payload=[{"question_id": "q"}])
+    evaluate.assert_not_called()
+
+
+def test_a_run_fails_loudly_when_jeen_cant_be_read(client):
+    """Not a 404 "no golden questions", and no run with another set of questions."""
+    failure = AsyncMock(
+        side_effect=RuntimeError("Jeen prompt-lab: Name or service not known")
+    )
+    with (
+        patch(f"{ORCH}.fetch_jeen_sql_pairs_with_tags", failure),
+        patch(f"{ORCH}.fetch_jeen_sql_pairs", failure),
+        patch(f"{ORCH}.langfuse_client") as langfuse,
+        patch(f"{ORCH}._run_dataset_pipeline") as pipeline,
+    ):
+        langfuse.enabled = True
+        connection = client.post(
+            "/api/evaluations/run-connection",
+            params={"connection_id": next(_next_connection)},
+        )
+        dataset = client.post(
+            "/api/evaluations/run-dataset",
+            params={
+                "dataset_name": "text2sql_production",
+                "connection_id": next(_next_connection),
+            },
+        )
+    for response in (connection, dataset):
+        assert response.status_code == 502
+        assert "Name or service not known" in response.json()["detail"]
+    pipeline.assert_not_called()
+    langfuse.sync_dataset.assert_not_called()

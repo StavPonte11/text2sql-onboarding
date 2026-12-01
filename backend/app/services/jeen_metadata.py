@@ -3,8 +3,10 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Any
 
+import httpx
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
+from mcp.shared.exceptions import McpError
 
 from app.config import settings
 
@@ -78,6 +80,42 @@ def jeen_prompt_lab_url() -> str:
     )
 
 
+# What opening the prompt-lab endpoint answers when Jeen says, plainly, that this
+# key may not use it (401/403: no "Prompt lab") or that it has no such endpoint
+# (an older Jeen). Only these fall back to the main endpoint: a timeout, a DNS
+# failure or a 5xx is raised, so a run fails loudly instead of quietly
+# evaluating on the knowledge pairs.
+_NO_PROMPT_LAB_ACCESS = {401, 403}
+_NO_PROMPT_LAB_ENDPOINT = 404
+# The MCP client turns a 404 on initialize into this JSON-RPC error
+_SESSION_TERMINATED = 32600
+
+
+def _prompt_lab_refusal(exc: BaseException) -> int | None:
+    """
+    401, 403 or 404 when opening the prompt-lab endpoint failed because Jeen
+    answered so, else None. The status is inside the MCP client's
+    ExceptionGroup (an httpx.HTTPStatusError), or, for a 404, a "Session
+    terminated" McpError.
+    """
+    stack, seen = [exc], set()
+    while stack:
+        error = stack.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, httpx.HTTPStatusError):
+            status = error.response.status_code
+            if status in _NO_PROMPT_LAB_ACCESS or status == _NO_PROMPT_LAB_ENDPOINT:
+                return status
+            return None
+        if isinstance(error, McpError) and error.error.code == _SESSION_TERMINATED:
+            return _NO_PROMPT_LAB_ENDPOINT
+        stack.extend(getattr(error, "exceptions", None) or ())
+        stack.extend((error.__cause__, error.__context__))
+    return None
+
+
 async def _has_prompt_tests(session: ClientSession) -> bool:
     return PROMPT_TESTS_TOOL in {t.name for t in (await session.list_tools()).tools}
 
@@ -141,6 +179,7 @@ async def fetch_jeen_sql_pairs(connection_id: int) -> list[dict[str, Any]]:
     """
     lab_url = jeen_prompt_lab_url()
     opened = False
+    refusal: int | None = None
     try:
         async with get_jeen_mcp_session(lab_url) as session:
             opened = True
@@ -155,8 +194,26 @@ async def fetch_jeen_sql_pairs(connection_id: int) -> list[dict[str, Any]]:
                 exc_info=True,
             )
             raise
-        # No prompt-lab endpoint, or this key may not use it (no "Prompt lab")
-        logger.warning(f"[JeenMetadata] Jeen prompt-lab endpoint {lab_url}: {e}")
+        refusal = _prompt_lab_refusal(e)
+        if refusal is None:
+            # Jeen didn't say no: it couldn't be reached (timeout, DNS, 5xx).
+            # Falling back would quietly swap the golden questions for the
+            # agent's own few-shot pairs, so fail instead.
+            logger.error(
+                f"[JeenMetadata] Could not open Jeen's prompt-lab endpoint {lab_url} "
+                f"for connection {connection_id}: {e}",
+                exc_info=True,
+            )
+            raise
+        logger.warning(
+            f"[JeenMetadata] Jeen prompt-lab endpoint {lab_url} answered {refusal}: "
+            + (
+                'this key may not use it (turn on "Prompt lab" for it in Jeen)'
+                if refusal in _NO_PROMPT_LAB_ACCESS
+                else "this Jeen has no prompt-lab endpoint"
+            )
+            + "; trying the main endpoint"
+        )
     try:
         async with get_jeen_mcp_session() as session:
             if await _has_prompt_tests(session):
@@ -164,9 +221,13 @@ async def fetch_jeen_sql_pairs(connection_id: int) -> list[dict[str, Any]]:
                     *await _prompt_tests(session, connection_id)
                 )
             logger.warning(
-                f"[JeenMetadata] Jeen has no {PROMPT_TESTS_TOOL} for this key (turn "
-                f'on "Prompt lab" for it in Jeen): connection {connection_id}\'s '
-                "golden questions are its knowledge pairs"
+                f"[JeenMetadata] Jeen has no {PROMPT_TESTS_TOOL} for this key"
+                + (
+                    ' (turn on "Prompt lab" for it in Jeen)'
+                    if refusal in _NO_PROMPT_LAB_ACCESS
+                    else ""
+                )
+                + f": connection {connection_id}'s golden questions are its knowledge pairs"
             )
             return await _knowledge_pairs(session, connection_id)
     except Exception as e:
