@@ -1,3 +1,4 @@
+from core.trino import TrinoExecutionResult
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 from agent.nodes.refiner_graph import refiner_subgraph
@@ -7,7 +8,7 @@ from agent.state import AgentState
 
 
 @pytest.mark.asyncio
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 @patch("agent.nodes.refiner.get_llm")
 @patch(
     "agent.nodes.refiner.EnrichmentOrchestrator.enrich_query",
@@ -33,13 +34,7 @@ async def test_e2e_mocked_success_loop(
     mock_get_llm.return_value = mock_llm
 
     # 2. Setup Trino DB to succeed on the first try
-    class MockTrinoResult:
-        rows = [["Alice"]]
-        columns = ["name"]
-        success = True
-        error_message = None
-
-    mock_exec.return_value = MockTrinoResult()
+    mock_exec.return_value = TrinoExecutionResult(success=True, rows=[["Alice"]], columns=["name"], row_count=1)
 
     state = {
         "user_query": "get data",
@@ -71,7 +66,7 @@ async def test_e2e_mocked_success_loop(
 
 
 @pytest.mark.asyncio
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 @patch("agent.nodes.refiner.get_llm")
 @patch("agent.services.enrichment_orchestrator.FilterExtractor.extract")
 async def test_e2e_max_iterations_exhausted(mock_extract, mock_get_llm, mock_exec):
@@ -91,11 +86,7 @@ async def test_e2e_max_iterations_exhausted(mock_extract, mock_get_llm, mock_exe
     mock_get_llm.return_value = mock_llm
 
     # 2. Setup Trino DB to endlessly fail
-    class MockFailedTrinoResult:
-        success = False
-        error_message = "Syntax error"
-
-    mock_exec.return_value = MockFailedTrinoResult()
+    mock_exec.return_value = TrinoExecutionResult(success=False, error_message="Syntax error")
 
     state = {
         "user_query": "get data",
@@ -123,7 +114,7 @@ async def test_e2e_max_iterations_exhausted(mock_extract, mock_get_llm, mock_exe
 
 
 @pytest.mark.asyncio
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 @patch("agent.nodes.refiner.get_llm")
 @patch("agent.services.enrichment_orchestrator.FilterExtractor.extract")
 async def test_e2e_early_termination_unanswerable(
@@ -168,7 +159,7 @@ async def test_e2e_early_termination_unanswerable(
 
 
 @pytest.mark.asyncio
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 @patch("agent.nodes.refiner.get_llm")
 @patch(
     "agent.nodes.refiner.EnrichmentOrchestrator.enrich_query",
@@ -195,13 +186,7 @@ async def test_e2e_data_inspection_loop_not_satisfied(
     mock_refiner_llm.return_value.ainvoke = mock_refiner_chain.ainvoke
 
     # Trino always succeeds
-    class MockTrinoResult:
-        rows = [["Data"]]
-        columns = ["col"]
-        success = True
-        error_message = None
-
-    mock_exec.return_value = MockTrinoResult()
+    mock_exec.return_value = TrinoExecutionResult(success=True, rows=[["Data"]], columns=["col"], row_count=1)
 
     state = {
         "user_query": "get data",

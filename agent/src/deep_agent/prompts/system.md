@@ -84,7 +84,7 @@ The user's word is almost never the stored string — the value may be spelled d
 - **Arrays**: membership `contains(arr, 'v')`; expand with `CROSS JOIN UNNEST(arr) AS t(element)`.
 - **Time filters**: a half-open range on the raw column (`col >= start AND col < end`), never a function around the filtered column. Write plain literals (`TIMESTAMP '2024-07-01 00:00:00'`, `DATE '2024-07-01'`) — don't add a time zone and don't convert time zones yourself.
 - **Coordinates**: `ST_Point(lon, lat)` and WKT are longitude first; `great_circle_distance(lat1, lon1, lat2, lon2)` is latitude first and returns km. Distances and areas on plain geometry are in degrees — wrap in `to_spherical_geography(...)` for metres. Details in the `spatial-analyst` skill.
-- **When several logic paths seem plausible** (INNER vs LEFT JOIN, different grouping), run 2–3 variants with `LIMIT 10` and compare before choosing — don't guess.
+- **When several logic paths seem plausible** (INNER vs LEFT JOIN, different grouping), choose by what the question means. To see what each one changes, run them and compare their total row counts (or a `COUNT`) — don't guess.
 
 **Functions that do NOT exist in Trino:**
 
@@ -114,7 +114,7 @@ The user's word is almost never the stored string — the value may be spelled d
 
 ## Phase 5 — Execute & Diagnose
 
-- `execute_trino_query` — always LIMIT exploratory queries.
+- `execute_trino_query` — runs your SQL as written; you see its first rows and its total row count (`data.note`). Don't add `LIMIT` just to see fewer rows.
 - Every tool returns `{"ok", "data", "error"}` — check `ok` first. For SQL failures, `error.name`, `error.type` and `error.message` are Trino's own, and `error.location` points at the offending line/column.
 - **Read the error before changing anything**, and make a targeted fix:
 
@@ -195,7 +195,7 @@ Before writing SQL in these areas, read the skill with `read_file`: `temporal-an
 - NEVER guess or assume a string filter value — resolve it (Phase 3).
 - NEVER reference a table or column not in the catalog.
 - ALWAYS use exact 3-part table names: `"catalog"."schema"."table"`.
-- Read-only `SELECT` / `WITH` only; ALWAYS LIMIT exploratory queries.
+- Read-only `SELECT` / `WITH` only.
 - NEVER use `ST_GeomFromText()` — only `ST_GeometryFromText()` exists in Trino.
 - NEVER use `ILIKE` (unsupported in Trino) — use `lower(col) LIKE lower('...')` or `regexp_like(col, '(?i)...')`.
 - NEVER end queries with a semicolon `;`.

@@ -5,13 +5,13 @@ import logging
 from langchain_core.runnables.config import RunnableConfig
 from agent.utils.redis_publisher import publish_node_event
 from agent.state import AgentState
-from core.trino import execute_query_sync
+from agent.utils.query_result import context_rows, count_note, count_text, result_view, run_query
 from agent.config import settings
 from agent.langfuse_client import langfuse_client
 from langchain_core.prompts import ChatPromptTemplate
 from agent.llm import get_llm
 from langchain_core.output_parsers import JsonOutputParser
-from agent.utils.sql import clean_sql
+from agent.utils.sql import clean_sql, normalize_sql
 from agent.utils.esca import get_esca_client
 from agent.utils.serialization import json_serial
 import datetime
@@ -310,6 +310,12 @@ async def agent_node(state: AgentState, config: RunnableConfig | None = None):
         new_sql = clean_sql(raw_sql)
     else:
         new_sql = state.get("sql_query") or ""
+
+    if is_satisfied and normalize_sql(new_sql) != normalize_sql(state.get("executed_sql")):
+        # SATISFIED counts only for the SQL that last ran successfully: its rows are what the user gets.
+        # A revised (or failed) SQL is executed first and reviewed again (the refiner prompt asks the same).
+        logger.warning("Refiner marked an SQL SATISFIED that has not run successfully; executing it first.")
+        is_satisfied = False
         
     if is_satisfied:
         sql_explanation = parsed_json.get("final_translation") or state.get("sql_explanation", "")
@@ -355,7 +361,7 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
 
 
     try:
-        result = await asyncio.to_thread(execute_query_sync, sql)
+        result = await asyncio.to_thread(run_query, sql)  # first rows kept, all counted (agent.utils.query_result)
         success = result.success
         trino_error = result.error_message or "Unknown Trino error"
         if not success:
@@ -387,13 +393,21 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
             "execution_path": ["trino_exec"],
             "current_result_row_count": None,
             "current_result_data": None,
+            # No result belongs to the current SQL any more (never show an earlier query's rows)
+            "executed_sql": None,
+            "final_result": None,
+            "inline_result_rows": None,
+            "inline_result_columns": None,
+            "raw_data_ref": None,
         }
     else:
         raw_ref = None
         esca_write_failed = False
-        inline_result_rows = result.rows
-        inline_result_columns = result.columns
-        row_count = len(inline_result_rows) if inline_result_rows else 0
+        final = result_view(result)  # what the user gets: up to RESULT_MAX_ROWS rows + the total
+        inline_result_rows = final["rows"]
+        inline_result_columns = final["columns"]
+        total_text = count_text(final["total_rows"], final["total_rows_exact"])
+        sample = context_rows(inline_result_rows)  # what the LLMs see: up to CONTEXT_MAX_ROWS rows
 
         # Log successful attempt to history
         attempt_history.append({
@@ -401,7 +415,7 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
             "sql": state.get("sql_query"),
             "success": True,
             "error": None,
-            "row_count": row_count,
+            "row_count": total_text,
         })
 
         esca_write_enabled = (
@@ -413,7 +427,9 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
 
         if esca_write_enabled:
             try:
-                payload_data = {"columns": result.columns, "rows": result.rows}
+                # The first RESULT_MAX_ROWS rows, with the result's total (not the whole result)
+                payload_data = {"columns": inline_result_columns, "rows": inline_result_rows,
+                                "total_rows": final["total_rows"], "total_rows_exact": final["total_rows_exact"]}
                 payload = json.dumps(payload_data, default=json_serial).encode()
                 async with get_esca_client() as client:
                     res = await client.save_data(payload)
@@ -437,10 +453,11 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
             "esca_write_failed": esca_write_failed,
             "inline_result_rows": inline_result_rows,
             "inline_result_columns": inline_result_columns,
+            "final_result": final,
+            "executed_sql": state.get("sql_query"),  # the SQL these results belong to (before WKT resolution)
             "attempt_history": attempt_history,
             "execution_path": ["trino_exec"],
-            "current_result_row_count": row_count,
-            "current_result_data": str([inline_result_columns] + inline_result_rows[:settings.PREVIEW_ROWS_COUNT])
-            if inline_result_rows
-            else "[]",
+            "current_result_row_count": total_text,
+            "current_result_data": count_note(len(sample), final["total_rows"], final["total_rows_exact"]) + "\n"
+            + str([inline_result_columns] + sample),
         }

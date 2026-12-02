@@ -98,8 +98,11 @@ class ChatResponse(BaseModel):
     trace_id: str | None = None
     execution_path: list[str] | None = None
     is_unanswerable: bool = False
+    result: dict | None = (
+        None  # The final result: columns, rows (first RESULT_MAX_ROWS), total_rows, total_rows_exact
+    )
     verification: str | None = (
-        None  # Deep Agent answer verification status (matched, re_executed, ...)
+        None  # Deep Agent answer verification status (matched, not_executed, ...)
     )
     confidence: str | None = (
         None  # Deep Agent self-reported confidence (high / medium / low)

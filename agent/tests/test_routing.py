@@ -84,15 +84,11 @@ async def test_tts_g1_08_refiner_context_accumulation(
         "satisfaction_fail_count": 0,
     }
 
-    # Mock execute_query_sync to fail to add a new error
-    class FakeErrorResult:
-        success = False
-        error_message = "Error 3"
-        rows = []
-        columns = []
+    # Mock the Trino run to fail to add a new error
+    from core.trino import TrinoExecutionResult
 
     with patch(
-        "agent.nodes.refiner.execute_query_sync", return_value=FakeErrorResult()
+        "agent.nodes.refiner.run_query", return_value=TrinoExecutionResult(success=False, error_message="Error 3")
     ):
         with patch("agent.nodes.refiner.get_esca_client"):
             result = await trino_exec_node(state)

@@ -14,14 +14,20 @@ import pytest
 from core.trino import TrinoExecutionResult
 from langchain_core.messages import AIMessage
 
+from agent.utils import query_result
+
 from deep_agent.agent import create_deep_agent
-from deep_agent.answer import verification
-from deep_agent.answer.middleware import NOT_REVIEWED, NOT_RUN
+from deep_agent.answer.middleware import (
+    NOT_REVIEWED,
+    NOT_RUN,
+    NOT_RUN_LIMIT,
+    SKIPPED_ANSWERED,
+    SKIPPED_WITH_SUBMIT,
+)
 from deep_agent.answer.render import render_markdown
 from deep_agent.answer.schema import ANSWER_RECEIVED, answer_schema
 from deep_agent.answer.verification import normalize_sql, validation_summary
 from deep_agent.observability import run_metrics
-from deep_agent.tools import sql as sql_tools
 from deep_agent.validator.reviewer import SubmitVerdict, parse_brief, review_request
 from tests.deep_agent.conftest import system_text
 
@@ -39,9 +45,8 @@ def _trino(*args, **kwargs):
 
 @contextmanager
 def _fake_trino():
-    """Every execution in the run (agent, reviewer, full-rows run) — never the real Trino."""
-    with patch.object(sql_tools, "execute_query_sync", side_effect=_trino), \
-            patch.object(verification, "execute_query_sync", side_effect=_trino):
+    """Every execution in the run — never the real Trino."""
+    with patch.object(query_result, "execute_query_counted", side_effect=_trino):
         yield
 
 
@@ -197,16 +202,21 @@ async def test_off_mode_still_requires_that_the_sql_ran(scripted_model):
 
 
 @pytest.mark.asyncio
-async def test_truncated_sample_is_re_run_unchanged_for_all_rows(scripted_model):
-    sample = TrinoExecutionResult(success=True, rows=[[i] for i in range(6)], columns=["n"], row_count=6, query_id="s")
-    full = TrinoExecutionResult(success=True, rows=[[i] for i in range(40)], columns=["n"], row_count=40, query_id="f")
-    main = scripted_model(_execute(limit=5), _review(), _submit())
-    agent = create_deep_agent(model=main, semantic_validation="always", validator_model=scripted_model(_verdict("pass")))
-    with patch.object(sql_tools, "execute_query_sync", return_value=sample), \
-            patch.object(verification, "execute_query_sync", return_value=full) as rerun:
+async def test_reviewer_sees_context_rows_and_the_total(scripted_model, monkeypatch):
+    """The reviewer reads at most CONTEXT_MAX_ROWS rows of the result, with its real size."""
+    monkeypatch.setattr(query_result.settings, "CONTEXT_MAX_ROWS", 10)
+    big = TrinoExecutionResult(success=True, rows=[[i] for i in range(100)], columns=["n"], row_count=100,
+                               total_rows=6000, total_rows_exact=True, query_id="big")
+    reviewer = scripted_model(_verdict("pass"))
+    main = scripted_model(_execute(), _review(), _submit())
+    agent = create_deep_agent(model=main, semantic_validation="always", validator_model=reviewer)
+    with patch.object(query_result, "execute_query_counted", return_value=big):
         state = await agent.ainvoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "s"}})
-    assert state["final_result"]["status"] == "re_executed" and state["final_result"]["result"]["row_count"] == 40
-    assert rerun.call_args.args[0].startswith(SQL)
+    request = "\n".join(m.text for m in reviewer.seen[0] if m.type == "human")
+    assert "6,000 rows in total; showing the first 10." in request
+    assert "[9]" in request and "[10]" not in request
+    assert "The result has 6,000 rows (you see the first 10)" in request
+    assert state["final_result"]["status"] == "matched" and len(state["final_result"]["result"]["rows"]) == 100
 
 
 # ── strict submit: no fallback ────────────────────────────────────────────────
@@ -391,8 +401,8 @@ def test_needs_check_requires_named_checks():
 
 def test_pending_checks_without_new_queries_are_shown_as_none():
     records = [{"verdict": "needs_check", "checks": ["c1"], "after_execution": 1}]
-    executed = [{"submitted_sql": SQL, "executed_sql": SQL, "columns": ["n"], "rows": [[42]], "row_count": 1,
-                 "truncated": False}]
+    executed = [{"submitted_sql": SQL, "executed_sql": SQL, "columns": ["n"], "rows": [[42]], "total_rows": 1,
+                 "total_rows_exact": True}]
     text = review_request([QUESTION], SQL, [], executed, records)
     assert "- c1" in text and "Queries the analyst ran since\n(none)" in text
 
@@ -419,15 +429,17 @@ def test_notes_flag_sql_that_keeps_a_single_row(sql, expected):
 def test_notes_flag_cut_off_and_empty_results_and_stay_quiet_otherwise():
     from deep_agent.validator.reviewer import answer_notes
 
-    rec = {"columns": ["a"], "rows": [[1]] * 100, "row_count": 100, "truncated": True}
-    assert "cut off at 100 rows" in answer_notes("SELECT a FROM t", rec)[0]
-    assert "empty (0 rows)" in answer_notes("SELECT a FROM t", {**rec, "rows": [], "row_count": 0, "truncated": False})[0]
-    assert answer_notes("SELECT a FROM t LIMIT 10", {**rec, "row_count": 3, "truncated": False}) == []
+    rec = {"columns": ["a"], "rows": [[1]] * 100, "total_rows": 6000, "total_rows_exact": True}
+    assert "The result has 6,000 rows (you see the first 10)" in answer_notes("SELECT a FROM t", rec)[0]
+    assert "more than 100,000 rows" in answer_notes("SELECT a FROM t", {**rec, "total_rows": 100_000,
+                                                                       "total_rows_exact": False})[0]
+    assert "empty (0 rows)" in answer_notes("SELECT a FROM t", {**rec, "rows": [], "total_rows": 0})[0]
+    assert answer_notes("SELECT a FROM t LIMIT 10", {**rec, "rows": [[1]] * 3, "total_rows": 3}) == []
 
 
 def test_notes_reach_the_reviewer():
     executed = [{"submitted_sql": "SELECT a FROM t ORDER BY b DESC LIMIT 1", "executed_sql": "x", "columns": ["a"],
-                 "rows": [[1]], "row_count": 1, "truncated": False}]
+                 "rows": [[1]], "total_rows": 1, "total_rows_exact": True}]
     text = review_request([QUESTION], "SELECT a FROM t ORDER BY b DESC LIMIT 1", [], executed)
     assert "## Notes on this answer" in text and "LIMIT 1" in text
 
@@ -563,3 +575,209 @@ async def test_on_demand_records_a_dispute_of_a_failed_review(scripted_model):
     assert _submit_results(state) == [ANSWER_RECEIVED]          # on demand: accepted
     review = state["final_result"]["semantic_validation"]
     assert review["verdict"] == "disputed" and review["response"].startswith("הספירה נכונה")
+
+
+# ── a SQL that differs from the executed one only in its LIMIT ───────────────
+
+def _record(executed_sql, total, exact=True):
+    return {"submitted_sql": executed_sql, "executed_sql": executed_sql, "columns": ["n"], "rows": [[1]] * min(total, 100),
+            "total_rows": total, "total_rows_exact": exact}
+
+
+@pytest.mark.parametrize("ran, total, submitted, same", [
+    ("SELECT a FROM t LIMIT 10", 3, "SELECT a FROM t", True),               # the LIMIT cut nothing
+    ("SELECT a FROM t LIMIT 10", 3, "select a from t limit 50;", True),
+    ("SELECT a FROM t", 40, "SELECT a FROM t LIMIT 100", True),             # the new LIMIT keeps every row
+    ("SELECT a FROM t ORDER BY a FETCH FIRST 10 ROWS ONLY", 3, "SELECT a FROM t ORDER BY a", True),
+    ("SELECT a FROM t LIMIT 10", 10, "SELECT a FROM t", False),             # 10 of 10: maybe cut
+    ("SELECT a FROM t", 6000, "SELECT a FROM t LIMIT 100", False),          # the new LIMIT drops rows
+    ("SELECT a FROM t LIMIT 10", 3, "SELECT a FROM t LIMIT 2", False),
+    ("SELECT a FROM t LIMIT 10", 3, "SELECT a FROM t LIMIT 10 OFFSET 1", False),  # OFFSET is part of the query
+    ("SELECT a FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES", 2, "SELECT a FROM t ORDER BY a", False),
+    ("SELECT a FROM t ORDER BY a FETCH FIRST ROWS ONLY", 1, "SELECT a FROM t ORDER BY a", False),  # 1 row: maybe cut
+    ("SELECT a FROM t ORDER BY a FETCH NEXT ROWS ONLY", 1, "SELECT a FROM t ORDER BY a", False),
+    ("WITH x AS (SELECT a FROM t LIMIT 5) SELECT a FROM x", 5, "WITH x AS (SELECT a FROM t) SELECT a FROM x", False),
+    ("SELECT a FROM t LIMIT 10", 3, "SELECT b FROM t", False),
+])
+def test_answers_with_accepts_only_a_limit_that_provably_changes_nothing(ran, total, submitted, same):
+    from deep_agent.answer.verification import answers_with
+
+    assert answers_with(submitted, _record(ran, total)) is same
+
+
+def test_a_count_that_stopped_proves_nothing():
+    from deep_agent.answer.verification import answers_with
+
+    assert not answers_with("SELECT a FROM t LIMIT 200000", _record("SELECT a FROM t", 100_000, exact=False))
+    assert answers_with("SELECT a FROM t", _record("SELECT a FROM t", 100_000, exact=False))  # the same SQL
+
+
+@pytest.mark.asyncio
+async def test_submitting_without_a_limit_that_cut_nothing_is_accepted_with_its_review(scripted_model):
+    """Ran and reviewed with LIMIT 10 (1 row came back); submitted without it: same rows, same review."""
+    main = scripted_model(_execute(f"{SQL} LIMIT 10"), _review(f"{SQL} LIMIT 10"), _submit(SQL))
+    state = await _run(main, scripted_model(_verdict("pass")))
+    assert _submit_results(state) == [ANSWER_RECEIVED]
+    final = state["final_result"]
+    assert final["status"] == "matched" and final["result"]["rows"] == [[42]]
+    assert final["semantic_validation"]["verdict"] == "passed" and final["semantic_validation"]["reviewed_final_sql"]
+
+
+@pytest.mark.asyncio
+async def test_a_limit_that_cut_rows_needs_the_sql_run_as_submitted(scripted_model):
+    """LIMIT 10 returned 10 rows (maybe cut): submitting the SQL without it is refused with the reason; the agent
+    runs it as written, has it reviewed, and the user gets that run's rows."""
+    def trino(sql, keep_rows, count_sql=None, count_limit=None, count_timeout_s=None, reuse_connection=False):
+        n = 10 if sql.endswith("LIMIT 10") else 40
+        return TrinoExecutionResult(success=True, rows=[[i] for i in range(n)], columns=["n"], row_count=n,
+                                    total_rows=n, query_id=f"q{next(_ids)}")
+
+    main = scripted_model(_execute(f"{SQL} LIMIT 10"), _review(f"{SQL} LIMIT 10"), _submit(SQL),
+                          _execute(SQL, call_id="e2"), _review(SQL, call_id="r2"), _submit(SQL, call_id="s2"))
+    reviewer = scripted_model(_verdict("pass"), _verdict("pass", call_id="v2"))
+    agent = create_deep_agent(model=main, semantic_validation="always", validator_model=reviewer)
+    with patch.object(query_result, "execute_query_counted", side_effect=trino):
+        state = await agent.ainvoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "lim"}})
+    assert _submit_results(state) == [NOT_RUN_LIMIT, ANSWER_RECEIVED]
+    final = state["final_result"]
+    assert final["status"] == "matched" and final["result"]["total_rows"] == 40
+
+
+# ── submit_answer must come alone ────────────────────────────────────────────
+
+def _together(*calls):
+    """One model message with several tool calls."""
+    return AIMessage("", tool_calls=[c.tool_calls[0] for c in calls])
+
+
+def _unanswered(state):
+    answered = {m.tool_call_id for m in state["messages"] if m.type == "tool"}
+    return [c["id"] for m in state["messages"] if m.type == "ai" for c in m.tool_calls if c["id"] not in answered]
+
+
+@pytest.mark.asyncio
+async def test_execute_sent_with_submit_is_not_dropped(scripted_model):
+    """The SQL hasn't run: the submit is refused, the execute is answered 'not run' (not silently dropped), and
+    the agent runs it on its own, has it reviewed and submits."""
+    main = scripted_model(_together(_execute(), _submit()), _execute(call_id="e2"), _review(),
+                          _submit(call_id="s2"))
+    calls = []
+
+    def trino(*args, **kwargs):
+        calls.append(args[0])
+        return _trino()
+
+    agent = create_deep_agent(model=main, semantic_validation="always", validator_model=scripted_model(_verdict("pass")))
+    with patch.object(query_result, "execute_query_counted", side_effect=trino):
+        state = await agent.ainvoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "solo1"}})
+    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    skipped = [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"]
+    assert skipped == [SKIPPED_WITH_SUBMIT]
+    assert len(calls) == 1                                   # only the execute that came on its own ran
+    assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
+
+
+@pytest.mark.asyncio
+async def test_review_sent_with_submit_is_not_run_and_the_submit_is_refused(scripted_model):
+    reviewer = scripted_model(_verdict("pass"))
+    main = scripted_model(_execute(), _together(_review(), _submit()), _review(call_id="r2"), _submit(call_id="s2"))
+    state = await _run(main, reviewer)
+    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 1                           # the review sent with the submit never ran
+    assert state["final_result"]["semantic_validation"]["verdict"] == "passed" and _unanswered(state) == []
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_submit_ends_the_run_without_running_the_other_calls(scripted_model):
+    """Already run and approved: the answer is accepted and the extra review is skipped (no wasted reviewer run)."""
+    reviewer = scripted_model(_verdict("pass"))
+    main = scripted_model(_execute(), _review(), _together(_review(call_id="r2"), _submit()))
+    state = await _run(main, reviewer)
+    assert _submit_results(state) == [ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 1
+    skipped = [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "r2"]
+    assert skipped == [SKIPPED_ANSWERED]
+    assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
+
+
+# ── reminders: one per stretch of work ───────────────────────────────────────
+
+def _reminders(state):
+    from deep_agent.context import REMINDER_NAME
+    return sum(1 for m in state["messages"] if getattr(m, "name", None) == REMINDER_NAME)
+
+
+@pytest.mark.asyncio
+async def test_an_approved_answer_written_as_text_again_gets_another_reminder(scripted_model):
+    """The live case: prose → reminder → submit refused (not reviewed) → review passes → prose again. The
+    review is real work since the first reminder, so a second reminder rescues the approved answer."""
+    main = scripted_model(_execute(), AIMessage("התשובה: 42 הזמנות"), _submit(), _review(),
+                          AIMessage("התשובה: 42 הזמנות"), _submit(call_id="s2"))
+    state = await _run(main, scripted_model(_verdict("pass")))
+    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+    assert _reminders(state) == 2
+    assert state["final_result"]["status"] == "matched"
+    assert state["final_result"]["semantic_validation"]["verdict"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_no_second_reminder_without_work_in_between(scripted_model):
+    """A refused submit isn't progress: prose → reminder → refused submit → prose ends without a loop."""
+    main = scripted_model(AIMessage("התשובה: 42"), _submit(), AIMessage("התשובה: 42"))
+    state = await _run(main, scripted_model())
+    assert _submit_results(state) == [NOT_RUN]
+    assert _reminders(state) == 1
+    assert state["final_result"]["status"] == "no_answer"
+
+
+# ── serving vs training for this round's changes ─────────────────────────────
+
+@pytest.mark.asyncio
+async def test_progress_reminders_are_serving_only(scripted_model):
+    """Serving rescues an answer written as text, again after real work; training observes and never reminds."""
+    script = lambda: scripted_model(AIMessage("טיוטה"), _execute(), AIMessage("התשובה: 42"), _submit())  # noqa: E731
+    serving = await _run(script(), mode="off", run_mode="serving", thread="srv")
+    main = script()
+    training = await _run(main, mode="off", run_mode="training", thread="trn")
+    assert _reminders(serving) == 2 and serving["final_result"]["status"] == "matched"
+    assert _reminders(training) == 0 and training["final_result"]["status"] == "no_answer"
+    assert len(main.seen) == 1                                   # the text ended the training run
+    assert training["final_result"]["model_note"] == "טיוטה"     # reported the same way in both modes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_mode", ["serving", "training"])
+async def test_submit_alone_and_the_limit_rule_are_the_same_in_both_modes(scripted_model, run_mode):
+    """Environment rules, not rescue: a submit sent with another call is refused and the call answered 'not run';
+    a LIMIT that cut nothing counts as the same SQL — in serving and in training alike."""
+    main = scripted_model(_together(_execute(f"{SQL} LIMIT 10"), _submit()), _execute(f"{SQL} LIMIT 10", call_id="e2"),
+                          _submit(SQL, call_id="s2"))
+    state = await _run(main, mode="off", run_mode=run_mode, thread=run_mode)
+    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    assert [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"] == [SKIPPED_WITH_SUBMIT]
+    assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
+
+
+@pytest.mark.asyncio
+async def test_calls_answered_not_run_are_not_work_for_another_reminder(scripted_model):
+    """After a reminder, a refused submit sent with another call (answered "not run") is no progress: prose
+    then ends the run instead of earning another reminder (no reminder loop)."""
+    main = scripted_model(AIMessage("התשובה: 42"), _together(_execute(), _submit()), AIMessage("התשובה: 42"))
+    state = await _run(main, scripted_model(), mode="off", thread="noloop")
+    assert _submit_results(state) == [NOT_RUN]
+    assert _reminders(state) == 1 and state["final_result"]["status"] == "no_answer"
+
+
+def test_a_non_integer_limit_is_not_comparable():
+    from deep_agent.answer.verification import answers_with, split_limit
+
+    assert split_limit("SELECT a FROM t LIMIT 1.5")[0] is None
+    assert not answers_with("SELECT a FROM t LIMIT 1.5", _record("SELECT a FROM t", 3))
+
+
+@pytest.mark.asyncio
+async def test_the_answer_shows_the_sql_the_model_submitted(scripted_model):
+    """A LIMIT that cut nothing: the rows come from the run, the SQL shown is the one submitted and reviewed."""
+    main = scripted_model(_execute(SQL), _review(f"{SQL} LIMIT 50"), _submit(f"{SQL} LIMIT 50"))
+    state = await _run(main, scripted_model(_verdict("pass")))
+    assert state["final_result"]["status"] == "matched" and state["final_result"]["sql"] == f"{SQL} LIMIT 50"

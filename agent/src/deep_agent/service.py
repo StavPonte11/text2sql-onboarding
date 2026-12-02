@@ -38,6 +38,7 @@ from agent.llm import get_llm
 from agent.utils.redis_publisher import publish_node_event
 from deep_agent import observability
 from deep_agent.agent import create_deep_agent
+from agent.utils.failures import run_failure
 from deep_agent.answer.render import render_markdown
 from deep_agent.context import DeepAgentContext, current_turn
 from deep_agent.prompts.registry import PROMPT_KEYS, load_prompt
@@ -51,7 +52,7 @@ _agent_lock: asyncio.Lock | None = None
 _checkpointer = None
 _pg_pool = None
 
-UNANSWERED = {"no_answer", "rejected", "re_execution_failed", "not_executed"}
+UNANSWERED = {"no_answer", "not_executed"}
 
 
 async def build_checkpointer():
@@ -195,7 +196,10 @@ def to_response(thread_id: str, final_result: dict[str, Any], trace_id: str | No
         "raw_data_ref": None,
         "sql_query": final_result.get("sql"),
         "sql_explanation": answer.get("explanation_he"),
-        "is_unanswerable": status in UNANSWERED,
+        "result": final_result.get("result"),  # up to RESULT_MAX_ROWS rows + total_rows (agent.utils.query_result)
+        # A run that raised isn't "unanswerable": `error` says why (callers retry e.g. a rate limit)
+        "is_unanswerable": status in UNANSWERED and not final_result.get("failed"),
+        **({"error": final_result.get("error")} if final_result.get("failed") else {}),
     }
 
 
@@ -247,6 +251,13 @@ async def run_deep_chat(
         state = (await agent.aget_state(config)).values
         final_result = {"status": "no_answer", "executed": False,
                         "error": f"stopped after {timeout_s:g}s: the caller does not wait longer"}
+    except Exception as exc:  # e.g. the model server answered 500: a reply that says so, not an error page
+        logger.exception("deep agent run %s failed", thread_id)
+        try:
+            state = (await agent.aget_state(config)).values
+        except Exception:  # the checkpointer may be what failed: report the original error anyway
+            state = {}
+        final_result = {"status": "no_answer", "executed": False, "error": run_failure(exc), "failed": True}
 
     await publish_node_event(thread_id, "deep:answer", "completed")
     execution_path = list(publisher.execution_path)

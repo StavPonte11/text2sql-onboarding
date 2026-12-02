@@ -60,7 +60,7 @@ requires-dist = [
     { name = "pydantic-settings", specifier = ">=2.7.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "shapely", specifier = ">=2.0.0" },
-    { name = "sqlglot", specifier = ">=25.0.0" },
+    { name = "sqlglot", specifier = ">=30.0.0" },
     { name = "trino", specifier = ">=0.328.0" },
     { name = "urllib3", specifier = ">=2.7.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.1" },

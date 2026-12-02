@@ -72,8 +72,10 @@ Run logs are opt-in and git-ignored (`agent/runs/`, `agent/*.jsonl`, `agent/*.cs
 
 A SQL answer needs two approvals **before** it is submitted:
 
-1. **It ran:** the SQL executed successfully with `execute_trino_query` in this turn (a limited sample counts; the
-   full rows are fetched once more for the user).
+1. **It ran:** the SQL executed successfully with `execute_trino_query` in this turn (the user gets that execution's
+   result: up to `RESULT_MAX_ROWS` rows and its total row count). A SQL that differs from the executed one only in its
+   outer `LIMIT` counts when the recorded result proves both return the same rows (that run's `LIMIT` cut nothing and
+   the new one keeps every row); otherwise it is refused and must be run as written. Reviews follow the same rule.
 2. **It answers the question:** the `semantic-validator` subagent (`src/deep_agent/validator/`) passed it. The agent
    calls it through `task` with the SQL and its assumptions; the reviewer's input is built by our code from facts — the
    user's own messages, the SQL, its recorded rows, the assumptions as claims to check, the catalog and the date —
@@ -108,18 +110,37 @@ was reviewed, `semantic_validation_passed`.
 
 Every SQL the deep agent runs goes through `agent/utils/sql_guard.py` (sqlglot, Trino dialect):
 - exactly one read-only statement (`SELECT` / `WITH` / set operations, plus `SHOW` / `DESCRIBE`); writes, DDL, `CALL`, `SET`, multi-statements, SQL comments and `TABLE(...)` pass-through functions are rejected with `FORBIDDEN_STATEMENT`
-- an outer `LIMIT` of cap + 1 is enforced at the AST level (`DEEP_AGENT_MAX_ROWS`, default 100; `DEEP_AGENT_MAX_SAMPLE_ROWS`, default 10) and results report `truncated`. A `LIMIT` / `FETCH FIRST` already within the cap is left as written, and set operations get the `LIMIT` in place so their `ORDER BY` survives
-- set either variable to `none` to disable that ceiling: SQL then runs exactly as written and every row is returned (mind the model's context size)
+- the SQL is never rewritten: no `LIMIT` is added (row limits are applied when the rows are read, below)
 - table and column names in `get_sample_rows` / `get_column_distinct_values` are parsed and quoted by sqlglot, never string-interpolated
 
 The guard is an application-level control. The Trino principal used by the agent should also be SELECT-only.
+
+### Query results and row limits (both agents)
+
+SQL runs exactly as written (`agent/utils/query_result.py`). Only the first rows are read: one more than needed,
+then the query is cancelled. When more rows exist, Trino counts them without sending them (`SELECT count(*)` over the
+query, capped and time-limited), so an LLM always learns the real size of a result ("6,000 rows in total; showing
+the first 10"):
+
+| Setting | Default | |
+|---|---|---|
+| `CONTEXT_MAX_ROWS` | `10` | rows of a query result any LLM sees: deep agent tool results and reviewer, structured refiner and finalizer |
+| `RESULT_MAX_ROWS` | `100` | rows of the final result returned to the user (`result` in the response, and the table in `summary`) |
+| `DISTINCT_VALUES_MAX_ROWS` | `50` | values shown by the deep agent's `get_column_distinct_values` |
+| `ROW_COUNT_LIMIT` | `100000` | a bigger result is reported as "more than 100,000" (`total_rows_exact: false`) |
+| `ROW_COUNT_TIMEOUT_S` | `15` | Trino's time limit for that count (`query_max_run_time`); a count that fails or times out is reported as "more than" the rows read |
+
+`get_sample_rows` reads `CONTEXT_MAX_ROWS` rows of a table and doesn't count the table.
+
+A run that raises (e.g. the model server answers 500) returns `error` with the reason and `is_unanswerable: false`
+(both agents), so callers can tell a failure from an unanswerable question; the backend shows it as the request's error.
 
 ### Tracing (deep agent)
 
 Every deep-agent run is **one Langfuse trace** built by `deep_agent.observability.build_run_config()`:
 - session = thread id, user = `user_id`, tag `deep-agent`, metadata `agent_version` (`DEEP_AGENT_VERSION` env, e.g. the git SHA, else the package version) and `connection_id`
 - all model calls, tool calls, and subagent calls are nested observations
-- `execute_trino_query` / `get_sample_rows` / `get_column_distinct_values` observations carry `trino_query_id`, `execution_time_ms`, `row_count`, `truncated` (or Trino's `error_name` / `error_type`) as metadata
+- `execute_trino_query` / `get_sample_rows` / `get_column_distinct_values` observations carry `trino_query_id`, `execution_time_ms`, `total_rows`, `total_rows_exact` (or Trino's `error_name` / `error_type`) as metadata
 - run-level scores: `deep-agent.model_calls`, `.tool_calls`, `.sql_executions`, `.latency_s`
 
 In Langfuse, filter traces by **tag = `deep-agent`** (save it as a view). Disable tracing with `DEEP_AGENT_TRACING_ENABLED=false`.
@@ -147,8 +168,8 @@ The agent service exposes one MCP tool per agent, each with only its own argumen
 
 The deep agent is built once per process and streams the same Redis `agent_stream:{thread_id}` events as the legacy graph
 (nodes `deep:<tool>` and `deep:answer`). Responses keep the legacy contract and add `verification`
-(matched / re_executed / rejected / re_execution_failed / no_answer), `executed` (the final SQL ran and the rows are
-Trino's), `recovered_from_text`, `semantic_validation` and `confidence`. Each turn's answer is checked only against SQL executed in that turn.
+(matched / not_executed / no_answer), `executed` (the final SQL ran and the rows are
+Trino's), `recovered_from_text`, `semantic_validation`, `confidence` and `result`. Each turn's answer is checked only against SQL executed in that turn.
 
 Clarifications are off (`DEEP_AGENT_CLARIFICATIONS_ENABLED=false`). When on, a clarification comes back as
 `status: "interrupted"` with `interrupt_details.type = "hitl_escalation"` (`subtype: "clarification"`); the user's answer

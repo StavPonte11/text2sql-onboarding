@@ -24,7 +24,14 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel
 
 from deep_agent.answer.schema import ANSWER_RECEIVED, last_submission
-from deep_agent.answer.verification import match_execution, normalize_sql, validation_summary, verify_answer
+from deep_agent.answer.verification import (
+    answers_with,
+    differs_only_in_limit,
+    match_execution,
+    normalize_sql,
+    validation_summary,
+    verify_answer,
+)
 from deep_agent.context import REMINDER_NAME, current_turn
 
 logger = logging.getLogger(__name__)
@@ -96,13 +103,19 @@ class AnswerRecoveryMiddleware(AgentMiddleware):
 
 
 class SubmitReminderMiddleware(AgentMiddleware):
-    """Send the model back once per turn when it stops without calling its submit tool.
+    """Send the model back when it stops without calling its submit tool — once per stretch of work.
 
     The configured model server sometimes ends a run with plain text instead of the forced
     submit call (and AnswerRecoveryMiddleware can only rescue text that is valid JSON for the
     schema). The work is then lost — e.g. a reviewer that found a real problem but never
-    returned its verdict. One reminder (a message named REMINDER_NAME, not counted as the
-    user's words) asks for the submit call; if the model still doesn't comply, the run ends as before.
+    returned its verdict. A reminder (a message named REMINDER_NAME, not counted as the
+    user's words) asks for the submit call.
+
+    A turn can reach "now submit" more than once (before a review and after it, after a refused submit), so
+    another reminder is sent when the model has done real work since the last one: a tool call other than the
+    submit tool that ran (a call sent with submit_answer is answered "not run" and isn't work either). A refused
+    submit isn't progress, so prose → reminder → refused submit → prose ends the run
+    as before, and the reminders stay bounded by the run's tool calls.
     """
 
     def __init__(self, tool_name: str) -> None:
@@ -115,8 +128,12 @@ class SubmitReminderMiddleware(AgentMiddleware):
         last = messages[-1] if messages else None
         if not isinstance(last, AIMessage) or last.tool_calls or state.get("structured_response") is not None:
             return None
-        if any(getattr(m, "name", None) == REMINDER_NAME for m in current_turn(messages)):
-            return None  # already reminded this turn
+        turn = current_turn(messages)
+        reminded = [i for i, m in enumerate(turn) if getattr(m, "name", None) == REMINDER_NAME]
+        if reminded and not any(isinstance(m, ToolMessage) and m.name != self.tool_name
+                                and m.text not in (SKIPPED_WITH_SUBMIT, SKIPPED_ANSWERED)  # not run: no work
+                                for m in turn[reminded[-1] + 1:]):
+            return None  # reminded, and no work done since: don't loop
         reminder = (f"You stopped without calling `{self.tool_name}`. Your work is delivered only through "
                     f"`{self.tool_name}` — call it now with your result.")
         return {"messages": [HumanMessage(reminder, name=REMINDER_NAME)], "jump_to": "model"}
@@ -135,6 +152,10 @@ def submit_fallback(tool_name: str, strict: bool = False) -> list[AgentMiddlewar
 
 NOT_RUN = ("Not submitted: this SQL has not run successfully in this turn. Run it with execute_trino_query, check "
            "its rows, have the semantic-validator review it, then submit it.")
+NOT_RUN_LIMIT = ("Not submitted: this exact SQL has not run in this turn. A query that differs from it only in its "
+                 "LIMIT ran, but with that LIMIT the rows differ (or can't be shown to be the same). Run this SQL "
+                 "exactly as you submit it with execute_trino_query, check its rows, have the semantic-validator "
+                 "review it, then submit it.")
 NOT_REVIEWED = ("Not submitted: the semantic-validator has not reviewed this exact SQL (a SQL that passed review "
                 "and was then changed counts as not reviewed; formatting differences don't matter). Submit exactly the "
                 "SQL that passed, or send this one to the semantic-validator (task) — the SQL in a ```sql block and "
@@ -157,18 +178,38 @@ def _failed_text(issues: list[dict[str, str]]) -> str:
 
 _REVIEWED = ("pass", "fail", "needs_check")  # verdicts of a completed review
 
+# Tool messages for the other calls in a message that also called submit_answer (never run).
+SKIPPED_WITH_SUBMIT = ("Not run: it was sent in the same message as submit_answer, which must be called on its own. "
+                       "Call it again if you still need it, and call submit_answer only after you have its result.")
+SKIPPED_ANSWERED = "Not run: your answer was submitted in the same message."
+
+
+def _other_calls(messages: list, submission: ToolMessage) -> list[dict[str, Any]]:
+    """The other tool calls of the model message that holds this submit_answer call."""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage) and any(c["id"] == submission.tool_call_id for c in message.tool_calls):
+            return [c for c in message.tool_calls if c["name"] != submission.name]
+    return []
+
 
 class SubmitApprovalMiddleware(AgentMiddleware):
     """Accept submit_answer only when the SQL has both approvals — recorded before the submit.
 
-    1. ran: the SQL matches a successful execute_trino_query in this turn (a sample counts)
-    2. reviewed (when review is required): the latest semantic-validator verdict for this SQL is a pass —
+    1. ran: a successful execute_trino_query in this turn returned this SQL's rows — the same SQL, or one that
+       differs only in its outer LIMIT with provably the same rows (verification.answers_with)
+    2. reviewed (when review is required): the latest semantic-validator verdict for this SQL (or one returning
+       the same rows) is a pass —
        or a fail and the agent gives `validation_response` (a dispute, recorded and shown to the user).
        A needs_check verdict is not a pass: the agent runs the checks and asks for review again.
        If DEEP_AGENT_VALIDATOR_MAX_ROUNDS reviews already ran this turn, the SQL is accepted as not validated.
 
     It only looks the records up; the judging happened before (the execution, the reviewer). A refused
     submission's tool message says why and the model is sent back.
+
+    submit_answer must come alone. LangChain takes it inside the model step, so other tool calls in the same
+    message would otherwise be dropped unanswered. They are never run, and each gets a tool message saying so:
+    with an accepted answer the run ends (an extra query or review would be wasted); with a refused (or invalid)
+    one the model is sent back and can call them again.
     """
 
     def __init__(self, require_review: bool, max_rounds: int | None = None) -> None:
@@ -184,18 +225,38 @@ class SubmitApprovalMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["model"])
     def after_model(self, state, runtime) -> dict[str, Any] | None:
-        submission = last_submission(state.get("messages") or [])
+        messages = state.get("messages") or []
+        submission = last_submission(messages)
+        if submission is None:
+            return None
+        decision = self._decide(state, submission)
+        others = _other_calls(messages, submission)
+        if not others:
+            return decision
+        accepted = (submission.text == ANSWER_RECEIVED and state.get("structured_response") is not None
+                    and not (decision or {}).get("jump_to"))
+        note = SKIPPED_ANSWERED if accepted else SKIPPED_WITH_SUBMIT
+        skipped = [ToolMessage(content=note, tool_call_id=c["id"], name=c["name"]) for c in others]
+        merged = {**(decision or {}), "messages": [*((decision or {}).get("messages") or []), *skipped]}
+        if not accepted:
+            merged["jump_to"] = "model"
+        return merged
+
+    def _decide(self, state, submission: ToolMessage) -> dict[str, Any] | None:
+        """The approval checks for the submission: None = accepted (or not ours to judge), else the state update."""
         answer = state.get("structured_response")
-        if submission is None or submission.text != ANSWER_RECEIVED or answer is None:
+        if submission.text != ANSWER_RECEIVED or answer is None:
             return None
         if getattr(answer, "needs_clarification", None) or not answer.sql:
             return None
         executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
-        if match_execution(answer.sql, executed) is None:
-            return self._refuse(submission, NOT_RUN)
+        record = match_execution(answer.sql, executed)
+        if record is None:
+            return self._refuse(submission, NOT_RUN_LIMIT if differs_only_in_limit(answer.sql, executed) else NOT_RUN)
         sql = normalize_sql(answer.sql)
         records = list(state.get("semantic_validations") or [])
-        reviews = [r for r in records if r.get("sql") == sql and r["verdict"] in _REVIEWED]
+        reviews = [r for r in records if r["verdict"] in _REVIEWED
+                   and (r.get("sql") == sql or answers_with(r.get("sql"), record))]
         failed = bool(reviews) and reviews[-1]["verdict"] == "fail"
         dispute = (
             {"semantic_validations": [{"id": uuid.uuid4().hex, "verdict": "disputed", "sql": sql,
@@ -221,6 +282,14 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         return self.after_model(state, runtime)
 
 
+def _last_model_text(turn: list) -> str | None:
+    """What the model last wrote this turn, when it ended without an answer (e.g. why it couldn't answer)."""
+    for message in reversed(turn):
+        if isinstance(message, AIMessage) and message.text.strip():
+            return message.text.strip()
+    return None
+
+
 class AnswerVerificationMiddleware(AgentMiddleware):
     """Bind each turn's structured answer to SQL executed in that turn and its real rows.
 
@@ -233,7 +302,8 @@ class AnswerVerificationMiddleware(AgentMiddleware):
     in the thread; from the first reset on, it ends the run instead.
 
     after_agent keeps the answer only as plain data in final_result and drops the pydantic object:
-    checkpoints can't restore the dynamically built `submit_answer` class.
+    checkpoints can't restore the dynamically built `submit_answer` class. A turn that ends without an answer
+    keeps the model's last text as final_result["model_note"], so the user sees why (e.g. the database was down).
 
     has_reviewer: whether final_result gets a review summary — the reviewer is available ("always" or
     "on_demand"); with review off it is None.
@@ -263,11 +333,14 @@ class AnswerVerificationMiddleware(AgentMiddleware):
     def after_agent(self, state, runtime) -> dict[str, Any] | None:
         executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
         final = verify_answer(state.get("structured_response"), executed)
+        record = match_execution(final["sql"], executed) if final.get("executed") else None
         final["recovered_from_text"] = any(
             (getattr(m, "additional_kwargs", None) or {}).get(RECOVERED_FLAG) for m in current_turn(state.get("messages") or [])
         )
         records = state.get("semantic_validations") or [] if self.has_reviewer else None
-        final["semantic_validation"] = validation_summary(records, final.get("sql"))
+        final["semantic_validation"] = validation_summary(records, final.get("sql"), record)
+        if final["status"] == "no_answer":
+            final["model_note"] = _last_model_text(current_turn(state.get("messages") or []))
         return {"final_result": final, "structured_response": None}
 
     async def aafter_agent(self, state, runtime) -> dict[str, Any] | None:

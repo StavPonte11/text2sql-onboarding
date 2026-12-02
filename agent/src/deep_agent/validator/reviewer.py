@@ -39,6 +39,8 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from agent.config import settings
+from agent.utils.query_result import context_rows, count_note, count_text
 from deep_agent.answer.middleware import submit_fallback
 from deep_agent.answer.schema import submission_strategy
 from deep_agent.answer.verification import match_execution, normalize_sql
@@ -101,9 +103,9 @@ def parse_brief(brief: str) -> tuple[str | None, list[str]]:
 
 
 def _rows_section(record: dict[str, Any]) -> str:
-    note = " (only part of the result: more rows exist)" if record.get("truncated") else ""
-    lines = [f"Columns: {record['columns']}", f"Rows returned: {record['row_count']}{note}"]
-    lines += [str(row) for row in record["rows"]]
+    rows = context_rows(record["rows"])
+    lines = [f"Columns: {record['columns']}", count_note(len(rows), record["total_rows"], record["total_rows_exact"])]
+    lines += [str(row) for row in rows]
     return "\n".join(lines)
 
 
@@ -128,10 +130,11 @@ def answer_notes(sql: str, record: dict[str, Any] | None) -> list[str]:
             notes.append("This SQL keeps a single row: " + "; ".join(single) + ". If the request asks for "
                          "'the most / the longest / the highest', check whether other rows share the top value — "
                          "dropping ties the user didn't ask to drop is a fail.")
-    if record is not None and record.get("truncated"):
-        notes.append(f"The result was cut off at {record['row_count']} rows — more rows exist. For a request that "
-                     "expects a short list (a top N, a few items per group), the SQL returns more than was asked.")
-    if record is not None and record.get("row_count") == 0:
+    if record is not None and (record["total_rows"] > settings.CONTEXT_MAX_ROWS or not record["total_rows_exact"]):
+        notes.append(f"The result has {count_text(record['total_rows'], record['total_rows_exact'])} rows (you see "
+                     f"the first {settings.CONTEXT_MAX_ROWS}). For a request that expects a short list (a top N, a few "
+                     "items per group), check that this many rows fits what was asked.")
+    if record is not None and record["total_rows_exact"] and record["total_rows"] == 0:
         notes.append("The result is empty (0 rows) — check whether a condition or a join makes it impossible.")
     return notes
 

@@ -5,9 +5,7 @@ model text), warnings, and the SQL.
 
 from typing import Any
 
-
-def _cell(value: Any) -> str:
-    return "" if value is None else str(value).replace("|", "\\|").replace("\n", " ")
+from agent.utils.query_result import result_table_markdown
 
 
 def render_markdown(final_result: dict[str, Any]) -> str:
@@ -21,15 +19,12 @@ def render_markdown(final_result: dict[str, Any]) -> str:
 
     result = final_result.get("result")
     if result:
-        header = "| " + " | ".join(_cell(c) for c in result["columns"]) + " |"
-        sep = "|" + "---|" * len(result["columns"])
-        body = ["| " + " | ".join(_cell(v) for v in row) + " |" for row in result["rows"]]
-        parts.append("\n".join([header, sep, *body]))
-        if result.get("truncated"):
-            parts.append(f"_מוצגות {result['row_count']} השורות הראשונות בלבד._")
+        parts.append(result_table_markdown(result))
     elif final_result.get("status") == "no_answer":
         reason = final_result.get("error")
         parts.append("⚠️ לא התקבלה תשובה סופית" + (f": {reason}" if reason else "."))
+        if final_result.get("model_note"):  # the model's own words on why it couldn't answer
+            parts.append("**הסבר הסוכן:**\n" + final_result["model_note"])
     elif final_result.get("error"):
         parts.append(f"⚠️ לא ניתן היה להריץ את השאילתה הסופית: {final_result['error']}")
 

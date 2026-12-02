@@ -143,7 +143,7 @@ Unit first, then start, then end.
 When the format is unknown, look before parsing:
 
 ```sql
-SELECT DISTINCT created_str FROM "catalog"."schema"."events" LIMIT 20
+SELECT DISTINCT created_str FROM "catalog"."schema"."events"
 ```
 
 ---

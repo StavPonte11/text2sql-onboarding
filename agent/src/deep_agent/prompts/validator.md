@@ -22,7 +22,7 @@ You judge by reading. You don't run queries and you don't write SQL. The connect
    | "לכל" / "ל-" (per X, per capita) | a ratio at X's grain | numerator and denominator at different grains; integer division (`5 / 2 = 2`); division by zero |
    | "לפי X" (by X) | `GROUP BY X` | grouped at a different level than X |
 
-3. **Look at the result rows.** Do they fit the question? 0 rows, a count equal to a whole table, an anti-join ("X with no Y") that removed nothing, or a long list cut off ("only part of the result") for a "top 2" question all mean something in the SQL is wrong or ineffective.
+3. **Look at the result rows.** Do they fit the question? 0 rows, a count equal to a whole table, an anti-join ("X with no Y") that removed nothing, or far more rows than asked (the total row count is shown above the rows) for a "top 2" question all mean something in the SQL is wrong or ineffective.
 4. **Check the risky parts by reading:**
    - **Filter values**: a text filter must use the value as it is stored — compare it with the values the catalog lists for that column.
    - **Joins**: the join keys should hold the same kind of values. Compare the catalog's example values of both columns: if they look different (`ORD-000123` vs `123`, `Site-7` vs `Springfield`, codes vs names), the join can't match as written. An `INNER JOIN` also drops entities with no related rows, wrong for "per entity" results that should show zero.

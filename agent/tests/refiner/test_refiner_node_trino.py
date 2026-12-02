@@ -3,18 +3,16 @@ import json
 from unittest.mock import patch, MagicMock, AsyncMock
 from agent.nodes.refiner import trino_exec_node
 from agent.state import AgentState
+from core.trino import TrinoExecutionResult
 
 # ─── HELPER CLASSES ──────────────────────────────────────────────────────────
 
 
-class MockTrinoResult:
-    """Mock structure matching the return type of execute_query_sync"""
-
-    def __init__(self, success, error_message=None, rows=None, columns=None):
-        self.success = success
-        self.error_message = error_message
-        self.rows = rows or []
-        self.columns = columns or []
+def MockTrinoResult(success, error_message=None, rows=None, columns=None):
+    """A result as agent.utils.query_result.run_query returns it (here: every row kept and counted)."""
+    rows = rows or []
+    return TrinoExecutionResult(success=success, error_message=error_message, rows=rows, columns=columns or [],
+                                row_count=len(rows), total_rows=len(rows) if success else None)
 
 
 class MockEscaClient:
@@ -43,7 +41,7 @@ class MockEscaClient:
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 async def test_trino_exec_success_with_transformations(
     mock_execute, mock_get_esca, mock_publish
 ):
@@ -89,18 +87,19 @@ async def test_trino_exec_success_with_transformations(
     assert result["trino_error"] is None
     assert result["raw_data_ref"] == "esca_999"
     assert result["esca_write_failed"] is False
-    assert result["current_result_row_count"] == 2
+    assert result["current_result_row_count"] == "2"
+    assert result["executed_sql"] == "SELECT * FROM users_table WHERE geom = @loc_tel_aviv_wkt@"  # before WKT
 
     # Verify successful attempt was logged to attempt_history
     assert len(result["attempt_history"]) == 1
     assert result["attempt_history"][-1]["success"] is True
-    assert result["attempt_history"][-1]["row_count"] == 2
+    assert result["attempt_history"][-1]["row_count"] == "2"
 
 
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 async def test_trino_exec_db_failure(mock_execute, mock_get_esca, mock_publish):
     """
     FAILURE PATH (DATABASE): If Trino throws an error, the node must capture it,
@@ -131,12 +130,15 @@ async def test_trino_exec_db_failure(mock_execute, mock_get_esca, mock_publish):
     # Verify ESCA was skipped entirely
     mock_get_esca.assert_not_called()
     assert result["current_result_row_count"] is None
+    # An earlier result doesn't belong to this SQL: it is cleared, never shown for it
+    assert result["final_result"] is None and result["executed_sql"] is None
+    assert result["inline_result_rows"] is None and result["raw_data_ref"] is None
 
 
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 @patch("agent.nodes.refiner.langfuse_client")
 async def test_trino_exec_esca_failure_survival(
     mock_langfuse, mock_execute, mock_get_esca, mock_publish
@@ -170,50 +172,44 @@ async def test_trino_exec_esca_failure_survival(
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 async def test_trino_exec_memory_shield_truncation(
     mock_execute, mock_get_esca, mock_publish
 ):
     """
-    MEMORY PROTECTION: The node must return all rows for inline_result_rows (so
-    subsequent nodes like satisfaction_check can evaluate them), but MUST truncate
-    `current_result_data` to exactly 5 rows so the LLM context window doesn't blow up.
+    CONTEXT LIMIT: the state keeps RESULT_MAX_ROWS rows for the user (final_result / inline_result_rows), while
+    the refiner's `current_result_data` holds only CONTEXT_MAX_ROWS rows, after a line with the real total.
     """
-    # Simulate a query returning 100 rows
-    mock_rows = [[i, f"user_{i}"] for i in range(100)]
-    mock_execute.return_value = MockTrinoResult(
-        success=True, rows=mock_rows, columns=["id", "name"]
-    )
+    mock_rows = [[i, f"user_{i}"] for i in range(6000)]
+    mock_execute.return_value = MockTrinoResult(success=True, rows=mock_rows, columns=["id", "name"])
     mock_get_esca.return_value = MockEscaClient()
 
-    state = AgentState(
-        sql_query="SELECT * FROM massive_table",
-        runtime_flags={"ESCA_WRITE_ENABLED": False, "PREVIEW_ROWS_COUNT": 15},
-    )
+    state = AgentState(sql_query="SELECT * FROM massive_table", runtime_flags={"ESCA_WRITE_ENABLED": False})
 
-    with patch("agent.nodes.refiner.settings.PREVIEW_ROWS_COUNT", 15):
+    with patch("agent.utils.query_result.settings.CONTEXT_MAX_ROWS", 10), \
+         patch("agent.utils.query_result.settings.RESULT_MAX_ROWS", 100):
         result = await trino_exec_node(state)
-    
-        # 1. Full data is preserved for state/ESCA
-        assert result["current_result_row_count"] == 100
-        assert len(result["inline_result_rows"]) == 100
-    
-        # 2. LLM Context payload is strictly truncated!
-        import ast
-    
-        # The node does: str([columns] + rows[:5])
-        llm_payload = ast.literal_eval(result["current_result_data"])
-    
-        # 1 header row + 15 data rows = 16 total items
-        assert len(llm_payload) == 16
-        assert llm_payload[0] == ["id", "name"]  # Header
-        assert llm_payload[-1] == [14, "user_14"]  # 15th data row
+
+    # 1. The user's result: the first RESULT_MAX_ROWS rows and the real total
+    assert result["current_result_row_count"] == "6,000"
+    assert len(result["inline_result_rows"]) == 100
+    assert result["final_result"]["total_rows"] == 6000 and len(result["final_result"]["rows"]) == 100
+
+    # 2. The LLM's view: a count line, then the header and CONTEXT_MAX_ROWS rows
+    import ast
+
+    note, payload = result["current_result_data"].split("\n", 1)
+    assert note == "6,000 rows in total; showing the first 10."
+    llm_payload = ast.literal_eval(payload)
+    assert len(llm_payload) == 11
+    assert llm_payload[0] == ["id", "name"]  # Header
+    assert llm_payload[-1] == [9, "user_9"]  # 10th data row
 
 
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 async def test_trino_exec_hard_exception_survival(
     mock_execute, mock_get_esca, mock_publish
 ):
@@ -247,7 +243,7 @@ async def test_trino_exec_hard_exception_survival(
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 async def test_trino_exec_esca_disabled_via_flags(
     mock_execute, mock_get_esca, mock_publish
 ):
@@ -275,7 +271,7 @@ async def test_trino_exec_esca_disabled_via_flags(
 @pytest.mark.asyncio
 @patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
 @patch("agent.nodes.refiner.get_esca_client")
-@patch("agent.nodes.refiner.execute_query_sync")
+@patch("agent.nodes.refiner.run_query")
 async def test_trino_exec_zero_rows_formatting(
     mock_execute, mock_get_esca, mock_publish
 ):
@@ -300,11 +296,8 @@ async def test_trino_exec_zero_rows_formatting(
     result = await trino_exec_node(state)
 
     assert result["trino_error"] is None
-    assert result["current_result_row_count"] == 0
-
-    # Looking closely at your code: `if inline_result_rows else "[]"`
-    # It correctly returns the literal string "[]" when rows are empty.
-    assert result["current_result_data"] == "[]"
+    assert result["current_result_row_count"] == "0"
+    assert result["current_result_data"] == "0 rows.\n[['id', 'name']]"
 
     # ESCA should still be called to save the schema/headers of the empty result
     esca_mock_instance.save_data_mock.assert_called_once()

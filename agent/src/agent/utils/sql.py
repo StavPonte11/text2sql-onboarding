@@ -1,5 +1,8 @@
 import re
 
+import sqlglot
+from sqlglot.errors import SqlglotError
+
 
 def clean_sql(query: str) -> str:
     """
@@ -25,6 +28,17 @@ def clean_sql(query: str) -> str:
         cleaned = cleaned[:-1].strip()
 
     return cleaned
+
+
+def normalize_sql(sql: str | None) -> str | None:
+    """Canonical form for comparing two SQL strings (whitespace, keyword case, comments, trailing ';', fences)."""
+    if not sql:
+        return None
+    cleaned = clean_sql(sql)
+    try:
+        return sqlglot.parse_one(cleaned, read="trino").sql(dialect="trino", comments=False)
+    except SqlglotError:
+        return " ".join(cleaned.split())
 
 
 def replace_unquoted_char(sql: str, old: str, new: str) -> str:

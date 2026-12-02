@@ -1,6 +1,7 @@
 import asyncio
 import functools
 import json
+import logging
 import uuid
 from mcp.server.fastmcp import FastMCP
 
@@ -13,6 +14,9 @@ from langfuse import observe
 
 from agent.config import settings
 from agent.llm import UnknownModelError, available_models, check_model, selected_model
+from agent.utils.failures import run_failure
+
+logger = logging.getLogger(__name__)
 
 mcp = FastMCP("Text2SQL Agent")
 
@@ -48,6 +52,51 @@ async def list_models() -> str:
         # not "error": callers treat that as a failed call — here the default model still works
         return json.dumps({"models": [], "default": settings.LLM_MODEL, "list_error": f"Could not list models: {e}"})
     return json.dumps({"models": models, "default": settings.LLM_MODEL})
+
+
+async def _invoke_graph(graph_input, config: dict) -> tuple[dict | None, Exception | None]:
+    """Run the structured graph; an exception (e.g. the model server answered 500) is returned, not raised."""
+    try:
+        return await agent_graph.ainvoke(graph_input, config=config), None
+    except Exception as exc:
+        logger.exception("structured agent run %s failed", config.get("configurable", {}).get("thread_id"))
+        return None, exc
+
+
+def failed_response(thread_id: str, exc: Exception) -> str:
+    """A run that raised: `error` says why (callers retry e.g. a rate limit), and it isn't "unanswerable" — the
+    question may be fine. The backend shows `error` as the request's error (HTTP 400) instead of a bare 502."""
+    reason = run_failure(exc)
+    return json.dumps({
+        "thread_id": thread_id,
+        "status": "completed",
+        "error": reason,
+        "summary": f"⚠️ לא התקבלה תשובה: {reason}",
+        "sql_query": None,
+        "result": None,
+        "execution_path": [],
+        "is_unanswerable": False,
+    })
+
+
+def completed_response(thread_id: str, result: dict, sql_query: str | None, trace_id: str | None,
+                       is_unanswerable: bool) -> str:
+    """The structured agent's answer as JSON, with its result (up to RESULT_MAX_ROWS rows + total_rows)."""
+    return json.dumps(
+        {
+            "thread_id": thread_id,
+            "status": "completed",
+            "summary": result.get("summary", ""),
+            "raw_data_ref": result.get("raw_data_ref"),
+            "sql_query": sql_query,
+            "sql_explanation": result.get("sql_explanation"),
+            "result": result.get("final_result"),
+            "trace_id": trace_id,
+            "execution_path": result.get("execution_path", []),
+            "is_unanswerable": is_unanswerable,
+        },
+        default=str,  # result rows hold Trino values (date, datetime, Decimal)
+    )
 
 
 @mcp.tool()
@@ -124,10 +173,9 @@ async def chat_with_agent(
             elif isinstance(resume_value, dict) and "feedback" in resume_value:
                 update_dict["feedback"] = resume_value["feedback"]
 
-        result = await agent_graph.ainvoke(Command(
-            update=update_dict,
-            resume=resume_value
-        ), config=config)
+        result, failure = await _invoke_graph(Command(update=update_dict, resume=resume_value), config)
+        if failure is not None:
+            return failed_response(thread_id, failure)
     else:
         if not query:
             return json.dumps({"error": "Query is required for new chat session."})
@@ -174,7 +222,7 @@ async def chat_with_agent(
                 for ext in prod_extractors:
                     active_extractors.append({"name": ext.name, "url": ext.url})
 
-        result = await agent_graph.ainvoke(
+        result, failure = await _invoke_graph(
             {
                 "user_query": query,
                 "allowed_tables": allowed_tables,
@@ -185,8 +233,10 @@ async def chat_with_agent(
                 "non_interactive": not hitl_enabled,
                 "connection_id": connection_id,
             },
-            config=config,
+            config,
         )
+        if failure is not None:
+            return failed_response(thread_id, failure)
 
     # Get trace_id from the Langfuse handler if available
     trace_id = getattr(langfuse_handler, "last_trace_id", None) if langfuse_handler else None
@@ -240,19 +290,8 @@ async def chat_with_agent(
     if final_state.values.get("ambiguity_type") == "unanswerable" or final_state.values.get("failure_reason"):
         is_unans = True
 
-    return json.dumps(
-        {
-            "thread_id": thread_id,
-            "status": "completed",
-            "summary": result.get("summary", ""),
-            "raw_data_ref": result.get("raw_data_ref"),
-            "sql_query": resolve_wkt_polygons(result.get("sql_query"), locations),
-            "sql_explanation": result.get("sql_explanation"),
-            "trace_id": trace_id,
-            "execution_path": result.get("execution_path", []),
-            "is_unanswerable": is_unans,
-        }
-    )
+    return completed_response(thread_id, result, resolve_wkt_polygons(result.get("sql_query"), locations), trace_id,
+                              is_unans)
 
 @mcp.tool()
 @observe()

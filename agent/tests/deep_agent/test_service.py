@@ -8,11 +8,10 @@ import pytest
 from core.trino import TrinoExecutionResult
 from langchain_core.messages import AIMessage
 
+from agent.utils import query_result
 from deep_agent import service
 from deep_agent.agent import create_deep_agent
-from deep_agent.answer import verification
 from deep_agent.service import StreamPublisher, run_deep_chat, to_response
-from deep_agent.tools import sql as sql_tools
 
 SQL = "SELECT COUNT(*) AS orders FROM orders WHERE status = 'shipped'"
 OK = TrinoExecutionResult(success=True, rows=[[466]], columns=["orders"], row_count=1, query_id="q-1")
@@ -53,7 +52,7 @@ def published():
 def test_completed_response_matches_legacy_contract():
     final = {"status": "matched", "verified": True, "sql": SQL, "error": None,
              "answer": {"explanation_he": "הסבר", "confidence": "high", "assumptions": []},
-             "result": {"columns": ["orders"], "rows": [[466]], "row_count": 1, "truncated": False, "query_id": "q"}}
+             "result": {"columns": ["orders"], "rows": [[466]], "total_rows": 1, "total_rows_exact": True, "query_id": "q"}}
     r = to_response("deep-1", final, "trace-1", ["deep:execute_trino_query"])
     assert r["status"] == "completed" and r["sql_query"] == SQL and r["sql_explanation"] == "הסבר"
     assert "| 466 |" in r["summary"] and "```sql" not in r["summary"]  # SQL is returned separately
@@ -62,9 +61,10 @@ def test_completed_response_matches_legacy_contract():
     assert to_response("t", {**final, "executed": True, "recovered_from_text": True}, None, [])["executed"] is True
     assert {"thread_id", "status", "summary", "raw_data_ref", "sql_query", "sql_explanation", "trace_id",
             "execution_path", "is_unanswerable"} <= set(r)
+    assert r["result"] == final["result"]                                # the rows and total, also as data
 
 
-@pytest.mark.parametrize("status", ["no_answer", "rejected", "re_execution_failed"])
+@pytest.mark.parametrize("status", ["no_answer", "not_executed"])
 def test_unanswered_statuses(status):
     assert to_response("t", {"status": status, "answer": None}, None, [])["is_unanswerable"] is True
 
@@ -80,7 +80,7 @@ def test_clarification_maps_to_free_text_hitl():
 @pytest.mark.asyncio
 async def test_clarify_then_resume_on_the_same_thread(policy_model, published):
     agent = create_deep_agent(model=policy_model(_policy), clarifications_enabled=True)
-    with patch.object(sql_tools, "execute_query_sync", return_value=OK):
+    with patch.object(query_result, "execute_query_counted", return_value=OK):
         first = await run_deep_chat(connection_id=89, query="כמה הזמנות נשלחו", thread_id="deep-t1", agent=agent)
         second = await run_deep_chat(connection_id=89, thread_id="deep-t1", agent=agent,
                                      resume_value={"approved": False, "feedback": "שנשלחו"})
@@ -106,7 +106,7 @@ async def test_turn_without_new_answer_does_not_repeat_the_previous_one(scripted
         AIMessage("still no answer"),  # reply to the submit reminder
     )
     agent = create_deep_agent(model=model)
-    with patch.object(sql_tools, "execute_query_sync", return_value=OK):
+    with patch.object(query_result, "execute_query_counted", return_value=OK):
         first = await run_deep_chat(connection_id=89, query="q1", thread_id="deep-t2", agent=agent)
         second = await run_deep_chat(connection_id=89, query="ותודה", thread_id="deep-t2", agent=agent)
     assert first["verification"] == "matched"
@@ -125,13 +125,12 @@ async def test_answer_must_run_in_its_own_turn(scripted_model, published):
         _answer(),
     )
     agent = create_deep_agent(model=model)
-    with patch.object(sql_tools, "execute_query_sync", side_effect=lambda *a, **k: TrinoExecutionResult(
-            success=True, rows=[[466]], columns=["orders"], row_count=1, query_id=str(uuid.uuid4()))), \
-         patch.object(verification, "execute_query_sync") as rerun:
+    with patch.object(query_result, "execute_query_counted", side_effect=lambda *a, **k: TrinoExecutionResult(
+            success=True, rows=[[466]], columns=["orders"], row_count=1, query_id=str(uuid.uuid4()))) as trino:
         first = await run_deep_chat(connection_id=89, query="q1", thread_id="deep-t3", agent=agent)
         second = await run_deep_chat(connection_id=89, query="ושוב", thread_id="deep-t3", agent=agent)
     assert first["verification"] == second["verification"] == "matched"
-    rerun.assert_not_called()
+    assert trino.call_count == 2                                         # one execution per turn, no re-run
 
 
 @pytest.mark.asyncio
@@ -139,7 +138,7 @@ async def test_checkpoints_hold_only_plain_data(scripted_model, published, caplo
     """The answer object isn't kept in thread state (checkpoints can't restore its class); final_result is."""
     agent = create_deep_agent(model=scripted_model(
         AIMessage("", tool_calls=[{"name": "execute_trino_query", "args": {"sql": SQL}, "id": "e1"}]), _answer()))
-    with patch.object(sql_tools, "execute_query_sync", return_value=OK):
+    with patch.object(query_result, "execute_query_counted", return_value=OK):
         await run_deep_chat(connection_id=89, query="q", thread_id="deep-t5", agent=agent)
     state = (await agent.aget_state({"configurable": {"thread_id": "deep-t5"}})).values
     assert state.get("structured_response") is None
@@ -160,7 +159,7 @@ async def test_timeout_s_cancels_the_run(scripted_model, published):
         return OK
 
     # A query already running in a worker thread can't be interrupted; the run stops there.
-    with patch.object(sql_tools, "execute_query_sync", side_effect=slow_query):
+    with patch.object(query_result, "execute_query_counted", side_effect=slow_query):
         r = await run_deep_chat(connection_id=89, query="q", thread_id="deep-t4", agent=agent, timeout_s=0.3)
     assert r["verification"] == "no_answer" and r["executed"] is False and r["is_unanswerable"] is True
     assert "stopped after 0.3s" in r["summary"]
@@ -236,7 +235,7 @@ async def test_review_appears_in_the_stream(scripted_model, published):
         AIMessage("", tool_calls=[{"name": "submit_verdict", "args": {"verdict": "pass"}, "id": "v1"}]),
     )
     agent = create_deep_agent(model=main, semantic_validation="always", validator_model=reviewer)
-    with patch.object(sql_tools, "execute_query_sync", return_value=OK):
+    with patch.object(query_result, "execute_query_counted", return_value=OK):
         r = await run_deep_chat(connection_id=89, query="q", thread_id="deep-t6", agent=agent)
     assert r["execution_path"] == ["deep:execute_trino_query", "deep:reviewer", "deep:answer"]
     assert r["semantic_validation"]["verdict"] == "passed"
@@ -254,3 +253,27 @@ async def test_a_subagent_step_is_named_by_its_subagent(published, input_str, in
     await publisher.on_tool_start({"name": "task"}, input_str, run_id=uuid.uuid4(), inputs=inputs)
     assert publisher.execution_path == [expected]
     assert published.await_args_list[-1].args[1:] == (expected, "active")
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_raises_is_a_reply_without_an_answer(published):
+    """e.g. the model server answered 500: the user gets a reply that says so, not a tool error (HTTP 502)."""
+    from types import SimpleNamespace
+
+    class Failing:
+        async def ainvoke(self, *a, **k):
+            raise RuntimeError("Error code: 500 - unexpected tokens remaining in message header")
+
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
+    r = await run_deep_chat(connection_id=89, query="q", thread_id="deep-fail", agent=Failing())
+    assert r["status"] == "completed" and r["verification"] == "no_answer"
+    assert r["is_unanswerable"] is False                     # a failed run, not an unanswerable question
+    assert r["error"].startswith("שגיאה בהרצת הסוכן (RuntimeError: Error code: 500")  # callers see why (e.g. retry a 429)
+    assert "שגיאה בהרצת הסוכן (RuntimeError: Error code: 500" in r["summary"]
+
+
+def test_a_no_answer_without_a_failure_has_no_error():
+    r = to_response("t", {"status": "no_answer", "answer": None}, None, [])
+    assert r["is_unanswerable"] is True and "error" not in r

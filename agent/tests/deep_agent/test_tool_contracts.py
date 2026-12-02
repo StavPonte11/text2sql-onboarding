@@ -7,6 +7,7 @@ import tiktoken
 from core.trino import TrinoExecutionResult
 
 import agent.utils.jeen_metadata_client as jmc
+from agent.utils import query_result
 from agent.utils.jeen_metadata_client import JeenMetadataClient, JeenMetadataError
 from deep_agent import tools
 from deep_agent.tools import DEEP_AGENT_TOOLS
@@ -47,6 +48,7 @@ def patched(request):
                                       error_type="INTERNAL_ERROR")
                  if fail else TrinoExecutionResult(success=True, rows=[[1]], columns=["a"], row_count=1))
     with patch.object(metadata_tools, "get_jeen_metadata_client", return_value=_client(fail)), \
+         patch.object(query_result, "execute_query_counted", return_value=trino_res), \
          patch.object(sql_tools, "execute_query_sync", return_value=trino_res), \
          patch.object(location_tools, "get_geojson_polygon", return_value=None if fail else {"type": "Polygon"}), \
          patch.object(location_tools, "geojson_to_simplified_wkt", return_value="'POLYGON((0 0, 1 0, 1 1, 0 0))'"):

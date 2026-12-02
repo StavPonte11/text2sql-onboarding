@@ -8,6 +8,8 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from agent.utils import query_result
+
 from deep_agent import observability, tools
 from deep_agent.agent import create_deep_agent
 from deep_agent.observability import RunMetrics, build_run_config, run_metrics
@@ -71,7 +73,7 @@ async def test_one_trace_tree_with_no_orphans(policy_model):
     config = build_run_config("thread-obs", user_id="u-1", callbacks=[recorder], tracing=False)
 
     with patch.object(metadata_tools, "get_jeen_metadata_client", return_value=client), \
-         patch.object(sql_tools, "execute_query_sync", return_value=trino):
+         patch.object(query_result, "execute_query_counted", return_value=trino):
         await agent.ainvoke({"messages": [("user", "כמה טיסות")]}, config)
 
     roots = recorder.roots()
@@ -115,16 +117,17 @@ def test_agent_version_prefers_explicit_env(monkeypatch):
 
 def test_trino_tools_annotate_the_tool_span():
     ok_res = TrinoExecutionResult(success=True, rows=[[1], [2]], columns=["a"], row_count=2, query_id="q-9",
-                                  execution_time_ms=34)
-    with patch.object(sql_tools, "execute_query_sync", return_value=ok_res), \
+                                  execution_time_ms=34, total_rows=6000, total_rows_exact=True)
+    with patch.object(query_result, "execute_query_counted", return_value=ok_res), \
          patch.object(sql_tools, "annotate_current_span") as annotate:
-        out = tools.execute_trino_query.invoke({"sql": "SELECT a FROM t", "limit": 1})
-    annotate.assert_called_once_with({"trino_query_id": "q-9", "execution_time_ms": 34, "row_count": 1, "truncated": True})
+        out = tools.execute_trino_query.invoke({"sql": "SELECT a FROM t"})
+    annotate.assert_called_once_with({"trino_query_id": "q-9", "execution_time_ms": 34, "total_rows": 6000,
+                                      "total_rows_exact": True})
     assert '"execution_time_ms":34' in out and '"query_id":"q-9"' in out
 
     err = TrinoExecutionResult(success=False, error_message="line 1:8: Column 'x' cannot be resolved",
                                error_name="COLUMN_NOT_FOUND", query_id="q-10", execution_time_ms=5)
-    with patch.object(sql_tools, "execute_query_sync", return_value=err), \
+    with patch.object(query_result, "execute_query_counted", return_value=err), \
          patch.object(sql_tools, "annotate_current_span") as annotate:
         tools.execute_trino_query.invoke({"sql": "SELECT x FROM t"})
     metadata, = annotate.call_args.args
@@ -149,7 +152,7 @@ def test_run_metrics():
     ]
     assert run_metrics(messages, 12.345) == RunMetrics(model_calls=3, tool_calls=3, sql_executions=2, latency_s=12.35)
     assert run_metrics(messages, 1, {"status": "matched", "executed": True}).final_sql_executed is True
-    assert run_metrics(messages, 1, {"status": "re_execution_failed", "executed": False}).final_sql_executed is False
+    assert run_metrics(messages, 1, {"status": "not_executed", "executed": False}).final_sql_executed is False
 
 
 def test_score_run_posts_one_score_per_metric():
@@ -189,7 +192,7 @@ async def test_real_langfuse_handler_produces_a_single_trace(policy_model):
     with patch.object(observability, "_langfuse_handler", return_value=CallbackHandler(public_key="pk-lf-unit-test")), \
          patch.object(metadata_tools, "get_jeen_metadata_client", return_value=MagicMock(
              get_catalog_prompt=AsyncMock(return_value="# c"), search_column_values=AsyncMock(return_value={"values": []}))), \
-         patch.object(sql_tools, "execute_query_sync", return_value=trino):
+         patch.object(query_result, "execute_query_counted", return_value=trino):
         config = build_run_config("thread-lf", user_id="user-lf", tracing=True)
         await agent.ainvoke({"messages": [("user", "q")]}, config)
     langfuse.flush()
@@ -207,5 +210,5 @@ async def test_real_langfuse_handler_produces_a_single_trace(policy_model):
     meta = {k.removeprefix("langfuse.observation.metadata."): v for k, v in trino_span.attributes.items()}
     assert meta["trino_query_id"] == "q-77"
     assert meta["execution_time_ms"] == 9
-    assert meta["row_count"] == 1
+    assert meta["total_rows"] == 1 and meta["total_rows_exact"] is True
     assert observability.langfuse_trace_id(config) == format(spans[0].context.trace_id, "032x")

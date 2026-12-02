@@ -117,6 +117,7 @@ async def test_agent_step2b_satisfied(
     state = AgentState(
         execution_path=["trino_exec"],
         sql_query="SELECT 1;",
+        executed_sql="SELECT 1;",  # the SQL that just ran
         trino_error=None,
     )
 
@@ -304,6 +305,7 @@ async def test_agent_satisfied_missing_translation_block(
     state = AgentState(
         execution_path=["trino_exec"],
         sql_query="SELECT 1;",
+        executed_sql="SELECT 1;",
         sql_explanation="Old explanation",  # Pre-existing state
         refinement_count=1,
     )
@@ -375,3 +377,24 @@ async def test_agent_langfuse_trace_id_missing_bypass(
 
     # Ensure trace tagging was completely skipped
     mock_langfuse._create_trace_tags_via_ingestion.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executed_sql", ["SELECT a FROM t", None], ids=["revised", "last-run-failed"])
+@patch("agent.nodes.refiner.langfuse_client")
+@patch("agent.nodes.refiner.publish_node_event", new_callable=AsyncMock)
+@patch("agent.nodes.refiner.get_llm")
+@patch("langchain_core.prompts.ChatPromptTemplate.from_messages")
+async def test_satisfied_counts_only_for_the_sql_that_ran(
+    mock_from_messages, mock_get_llm, mock_publish, mock_langfuse, executed_sql
+):
+    """The user gets the rows of the SQL that ran: a SATISFIED for a revised SQL (or after a failed run) is
+    executed and reviewed first instead of ending the loop."""
+    llm_response = '{"status": "SATISFIED", "sql_query": "SELECT a FROM t WHERE b = 1", "final_translation": "x"}'
+    setup_mock_chain(mock_from_messages, mock_get_llm, llm_response)
+    state = AgentState(execution_path=["trino_exec"], sql_query="SELECT a FROM t", executed_sql=executed_sql)
+
+    result = await agent_node(state)
+
+    assert result["is_satisfied"] is False
+    assert result["sql_query"] == "SELECT a FROM t WHERE b = 1"   # the revision runs next
