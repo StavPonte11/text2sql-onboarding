@@ -63,6 +63,8 @@ def split_limit(sql: str | None) -> tuple[str | None, Any]:
         if options is not None and (options.args.get("with_ties") or options.args.get("percent")):
             return None, _NO_LIMIT
         count = limit.args.get("count")
+        if count is None:  # FETCH FIRST ROWS ONLY: one row in Trino
+            count = exp.Literal.number(1)
     elif limit is not None:
         return None, _NO_LIMIT
     rows = None

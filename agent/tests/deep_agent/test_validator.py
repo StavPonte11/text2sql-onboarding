@@ -594,6 +594,8 @@ def _record(executed_sql, total, exact=True):
     ("SELECT a FROM t LIMIT 10", 3, "SELECT a FROM t LIMIT 2", False),
     ("SELECT a FROM t LIMIT 10", 3, "SELECT a FROM t LIMIT 10 OFFSET 1", False),  # OFFSET is part of the query
     ("SELECT a FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES", 2, "SELECT a FROM t ORDER BY a", False),
+    ("SELECT a FROM t ORDER BY a FETCH FIRST ROWS ONLY", 1, "SELECT a FROM t ORDER BY a", False),  # 1 row: maybe cut
+    ("SELECT a FROM t ORDER BY a FETCH NEXT ROWS ONLY", 1, "SELECT a FROM t ORDER BY a", False),
     ("WITH x AS (SELECT a FROM t LIMIT 5) SELECT a FROM x", 5, "WITH x AS (SELECT a FROM t) SELECT a FROM x", False),
     ("SELECT a FROM t LIMIT 10", 3, "SELECT b FROM t", False),
 ])
