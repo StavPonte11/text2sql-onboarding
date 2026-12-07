@@ -23,7 +23,7 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel
 
-from deep_agent.answer.schema import ANSWER_RECEIVED, last_submission
+from deep_agent.answer.schema import ANSWER_RECEIVED, TOOL_NAME, last_submission
 from deep_agent.answer.verification import (
     answers_with,
     differs_only_in_limit,
@@ -33,6 +33,7 @@ from deep_agent.answer.verification import (
     verify_answer,
 )
 from deep_agent.context import REMINDER_NAME, current_turn
+from deep_agent.middleware.repeat_guard import NOT_RUN_AGAIN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -116,13 +117,26 @@ class SubmitReminderMiddleware(AgentMiddleware):
     submit tool that ran (a call sent with submit_answer is answered "not run" and isn't work either). A refused
     submit isn't progress, so prose → reminder → refused submit → prose ends the run
     as before, and the reminders stay bounded by the run's tool calls.
+
+    Declining ends the run explicitly ("end"): an agent whose only tool is its submit tool (the reviewer) would
+    otherwise be sent back to the model by LangChain until a structured answer comes. After a failed review the
+    reminder says what to do with it (fix, or submit with a reason) instead of only asking for the call.
     """
 
     def __init__(self, tool_name: str) -> None:
         super().__init__()
         self.tool_name = tool_name
 
-    @hook_config(can_jump_to=["model"])
+    def _reminder(self, state) -> str:
+        reviews = state.get("semantic_validations") or []
+        if self.tool_name == TOOL_NAME and reviews and reviews[-1].get("verdict") == "fail":
+            return (f"You stopped without calling `{self.tool_name}`, after the semantic-validator failed your SQL. "
+                    "Fix the SQL for the issues it found (run it, then submit it again — it is reviewed again), or — if you are sure "
+                    f"it is right — call `{self.tool_name}` with the same SQL and `validation_response` explaining why.")
+        return (f"You stopped without calling `{self.tool_name}`. Your work is delivered only through "
+                f"`{self.tool_name}` — call it now with your result.")
+
+    @hook_config(can_jump_to=["model", "end"])
     def after_model(self, state, runtime) -> dict[str, Any] | None:
         messages = state.get("messages") or []
         last = messages[-1] if messages else None
@@ -132,15 +146,21 @@ class SubmitReminderMiddleware(AgentMiddleware):
         reminded = [i for i, m in enumerate(turn) if getattr(m, "name", None) == REMINDER_NAME]
         if reminded and not any(isinstance(m, ToolMessage) and m.name != self.tool_name
                                 and m.text not in (SKIPPED_WITH_SUBMIT, SKIPPED_ANSWERED)  # not run: no work
+                                and not m.text.startswith(NOT_RUN_AGAIN_PREFIX)
+                                or _carries_review(m)  # a review run inside submit_answer is work
                                 for m in turn[reminded[-1] + 1:]):
-            return None  # reminded, and no work done since: don't loop
-        reminder = (f"You stopped without calling `{self.tool_name}`. Your work is delivered only through "
-                    f"`{self.tool_name}` — call it now with your result.")
-        return {"messages": [HumanMessage(reminder, name=REMINDER_NAME)], "jump_to": "model"}
+            return {"jump_to": "end"}  # reminded, and no work done since: end, don't loop
+        return {"messages": [HumanMessage(self._reminder(state), name=REMINDER_NAME)], "jump_to": "model"}
 
-    @hook_config(can_jump_to=["model"])
+    @hook_config(can_jump_to=["model", "end"])
     async def aafter_model(self, state, runtime) -> dict[str, Any] | None:
         return self.after_model(state, runtime)
+
+
+def _carries_review(message) -> bool:
+    """A submit refusal that reports a review (failed, or asking for checks) — the review was real work."""
+    return isinstance(message, ToolMessage) and message.name == TOOL_NAME and message.text.startswith(
+        ("Not submitted: the semantic-validator failed", "Not submitted: the semantic-validator asks"))
 
 
 def submit_fallback(tool_name: str, strict: bool = False) -> list[AgentMiddleware]:
@@ -162,21 +182,29 @@ NOT_REVIEWED = ("Not submitted: the semantic-validator has not reviewed this exa
                 "your assumptions as '- ' lines — and submit after a pass.")
 
 
-def _checks_text(checks: list[str]) -> str:
+def _checks_text(checks: list[str], auto: bool = False) -> str:
     listed = "\n".join(f"- {c}" for c in checks)
+    then = ("then submit the SQL again — it is reviewed again and the review sees the checks' results." if auto else
+            "then ask the semantic-validator to review the SQL again (it will see the checks' results).")
     return ("Not submitted: the semantic-validator asks for these checks before it can decide:\n" f"{listed}\n\n"
-            "Run them with execute_trino_query, then ask the semantic-validator to review the SQL again "
-            "(it will see the checks' results).")
+            f"Run them with execute_trino_query, {then}")
 
 
-def _failed_text(issues: list[dict[str, str]]) -> str:
+def _failed_text(issues: list[dict[str, str]], auto: bool = False) -> str:
     listed = "\n".join(f"{n}. {i['problem']}\n   Evidence: {i['evidence']}" for n, i in enumerate(issues, 1))
+    fix = ("Fix it (run the corrected SQL, then submit it — it is reviewed when you submit)" if auto else
+           "Fix it (run it, have it reviewed, submit)")
     return ("Not submitted: the semantic-validator failed this SQL:\n" f"{listed}\n\n"
-            "Fix it (run it, have it reviewed, submit), or — if you are sure it is right — submit the same SQL "
-            "with `validation_response` explaining why.")
+            f"{fix}, or — if you are sure it is right — submit the same SQL with `validation_response` explaining why.")
 
 
 _REVIEWED = ("pass", "fail", "needs_check")  # verdicts of a completed review
+REVIEW_FAILED_TO_RUN = ("Not submitted: the semantic-validator was run on this SQL but returned no verdict. Submit it "
+                        "again to have it reviewed again.")
+REVIEW_ERROR = ("Not submitted: the semantic-validator could not review this SQL (it failed to run). Submit it again to "
+                "have it reviewed.")
+_REVIEW_RUN_CONFIG = {"configurable": {"ls_agent_type": "subagent"}}  # as deepagents' `task` runs a subagent
+_REVIEW_RAISED = "the review failed to run"
 
 # Tool messages for the other calls in a message that also called submit_answer (never run).
 SKIPPED_WITH_SUBMIT = ("Not run: it was sent in the same message as submit_answer, which must be called on its own. "
@@ -212,10 +240,12 @@ class SubmitApprovalMiddleware(AgentMiddleware):
     one the model is sent back and can call them again.
     """
 
-    def __init__(self, require_review: bool, max_rounds: int | None = None) -> None:
+    def __init__(self, require_review: bool, max_rounds: int | None = None, reviewer: Any = None) -> None:
         super().__init__()
         self.require_review = require_review
         self.max_rounds = max_rounds
+        self.reviewer = reviewer  # set: a ran-but-unreviewed submission is reviewed here instead of refused
+        self.auto = reviewer is not None
 
     @staticmethod
     def _refuse(submission: ToolMessage, reason: str) -> dict[str, Any]:
@@ -225,11 +255,16 @@ class SubmitApprovalMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["model"])
     def after_model(self, state, runtime) -> dict[str, Any] | None:
-        messages = state.get("messages") or []
-        submission = last_submission(messages)
+        submission = last_submission(state.get("messages") or [])
         if submission is None:
             return None
         decision = self._decide(state, submission)
+        if self.reviewer is not None and self._not_reviewed(decision):
+            decision = self._after_review(state, submission, self._run_review(state))
+        return self._with_other_calls(state, submission, decision)
+
+    def _with_other_calls(self, state, submission: ToolMessage, decision: dict[str, Any] | None) -> dict[str, Any] | None:
+        messages = state.get("messages") or []
         others = _other_calls(messages, submission)
         if not others:
             return decision
@@ -268,18 +303,78 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         if reviews and reviews[-1]["verdict"] == "pass":
             return None
         if reviews and reviews[-1]["verdict"] == "needs_check":
-            return self._refuse(submission, _checks_text(reviews[-1].get("checks") or []))
+            return self._refuse(submission, _checks_text(reviews[-1].get("checks") or [], self.auto))
         if failed:
-            return dispute or self._refuse(submission, _failed_text(reviews[-1]["issues"]))
+            return dispute or self._refuse(submission, _failed_text(reviews[-1]["issues"], self.auto))
         done = sum(1 for r in records if r["verdict"] in _REVIEWED)
         if self.max_rounds is not None and done >= self.max_rounds:
             return {"semantic_validations": [{"id": uuid.uuid4().hex, "verdict": "skipped", "sql": sql, "issues": [],
                                               "reason": f"review limit reached ({self.max_rounds})"}]}
         return self._refuse(submission, NOT_REVIEWED)
 
+    @staticmethod
+    def _not_reviewed(decision: dict[str, Any] | None) -> bool:
+        refusal = ((decision or {}).get("messages") or [None])[0]
+        return isinstance(refusal, ToolMessage) and refusal.content == NOT_REVIEWED
+
+    def _review_input(self, state) -> tuple[dict[str, Any], set]:
+        """The reviewer's input for the submitted SQL — what `task` would send — and the review ids known so far."""
+        answer = state["structured_response"]
+        brief = f"```sql\n{answer.sql}\n```\nAssumptions:\n" + "\n".join(f"- {a}" for a in answer.assumptions or [])
+        sub_state = {k: v for k, v in state.items() if k not in ("messages", "todos", "structured_response", "jump_to")}
+        sub_state["messages"] = [HumanMessage(brief)]
+        return sub_state, {r.get("id") for r in state.get("semantic_validations") or []}
+
+    def _run_review(self, state) -> list[dict[str, Any]] | Exception:
+        """Run the semantic-validator on the submission: its new review records, or the exception it raised."""
+        sub_state, known = self._review_input(state)
+        try:
+            result = self.reviewer.invoke(sub_state, _REVIEW_RUN_CONFIG)
+        except Exception as exc:  # noqa: BLE001 — a failed review must not end the agent's run
+            logger.warning("Review on submit failed: %s", exc, exc_info=True)
+            return exc
+        return [r for r in result.get("semantic_validations") or [] if r.get("id") not in known]
+
+    async def _arun_review(self, state) -> list[dict[str, Any]] | Exception:
+        sub_state, known = self._review_input(state)
+        try:
+            result = await self.reviewer.ainvoke(sub_state, _REVIEW_RUN_CONFIG)
+        except Exception as exc:  # noqa: BLE001 — a failed review must not end the agent's run
+            logger.warning("Review on submit failed: %s", exc, exc_info=True)
+            return exc
+        return [r for r in result.get("semantic_validations") or [] if r.get("id") not in known]
+
+    def _after_review(self, state, submission: ToolMessage, new: list[dict[str, Any]] | Exception) -> dict[str, Any]:
+        """The decision once the review on submit ran (or failed to run)."""
+        # A review of this SQL already failed this turn (raised, or ended without a verdict): failing again accepts the
+        # answer as not validated, so a reviewer that keeps failing can't trap the agent in submit → fail → submit
+        sql = normalize_sql(state["structured_response"].sql)
+        failed_before = any(r.get("verdict") == "error" and r.get("sql") == sql
+                            for r in state.get("semantic_validations") or [])
+        if isinstance(new, Exception):  # the reviewer raised (model error, timeout, ...)
+            record = {"id": uuid.uuid4().hex, "verdict": "error", "sql": sql, "issues": [],
+                      "reason": f"{_REVIEW_RAISED}: {type(new).__name__}: {new}"[:300]}
+            if failed_before:
+                return {"semantic_validations": [record]}
+            return self._refuse(submission, REVIEW_ERROR) | {"semantic_validations": [record]}  # the agent resubmits
+        reviewed = {**state, "semantic_validations": [*(state.get("semantic_validations") or []), *new]}
+        decision = self._decide(reviewed, submission)
+        decision = {**(decision or {}), "semantic_validations": [*new, *((decision or {}).get("semantic_validations") or [])]}
+        if self._not_reviewed(decision):  # the reviewer ended without a verdict
+            if failed_before:
+                return {"semantic_validations": new}
+            decision = self._refuse(submission, REVIEW_FAILED_TO_RUN) | {"semantic_validations": new}  # resubmit
+        return decision
+
     @hook_config(can_jump_to=["model"])
     async def aafter_model(self, state, runtime) -> dict[str, Any] | None:
-        return self.after_model(state, runtime)
+        submission = last_submission(state.get("messages") or [])
+        if submission is None:
+            return None
+        decision = self._decide(state, submission)
+        if self.reviewer is not None and self._not_reviewed(decision):
+            decision = self._after_review(state, submission, await self._arun_review(state))
+        return self._with_other_calls(state, submission, decision)
 
 
 def _last_model_text(turn: list) -> str | None:
