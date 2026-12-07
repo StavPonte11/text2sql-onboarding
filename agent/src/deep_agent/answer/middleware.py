@@ -201,6 +201,10 @@ def _failed_text(issues: list[dict[str, str]], auto: bool = False) -> str:
 _REVIEWED = ("pass", "fail", "needs_check")  # verdicts of a completed review
 REVIEW_FAILED_TO_RUN = ("Not submitted: the semantic-validator was run on this SQL but returned no verdict. Submit it "
                         "again to have it reviewed again.")
+REVIEW_ERROR = ("Not submitted: the semantic-validator could not review this SQL (it failed to run). Submit it again to "
+                "have it reviewed.")
+_REVIEW_RUN_CONFIG = {"configurable": {"ls_agent_type": "subagent"}}  # as deepagents' `task` runs a subagent
+_REVIEW_RAISED = "the review failed to run"
 
 # Tool messages for the other calls in a message that also called submit_answer (never run).
 SKIPPED_WITH_SUBMIT = ("Not run: it was sent in the same message as submit_answer, which must be called on its own. "
@@ -251,11 +255,13 @@ class SubmitApprovalMiddleware(AgentMiddleware):
 
     @hook_config(can_jump_to=["model"])
     def after_model(self, state, runtime) -> dict[str, Any] | None:
-        messages = state.get("messages") or []
-        submission = last_submission(messages)
+        submission = last_submission(state.get("messages") or [])
         if submission is None:
             return None
-        return self._with_other_calls(state, submission, self._decide(state, submission))
+        decision = self._decide(state, submission)
+        if self.reviewer is not None and self._not_reviewed(decision):
+            decision = self._after_review(state, submission, self._run_review(state))
+        return self._with_other_calls(state, submission, decision)
 
     def _with_other_calls(self, state, submission: ToolMessage, decision: dict[str, Any] | None) -> dict[str, Any] | None:
         messages = state.get("messages") or []
@@ -311,29 +317,63 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         refusal = ((decision or {}).get("messages") or [None])[0]
         return isinstance(refusal, ToolMessage) and refusal.content == NOT_REVIEWED
 
-    async def _review(self, state, answer) -> list[dict[str, Any]]:
-        """Run the semantic-validator on the submitted SQL, as `task` would; its new review records."""
+    def _review_input(self, state) -> tuple[dict[str, Any], set]:
+        """The reviewer's input for the submitted SQL — what `task` would send — and the review ids known so far."""
+        answer = state["structured_response"]
         brief = f"```sql\n{answer.sql}\n```\nAssumptions:\n" + "\n".join(f"- {a}" for a in answer.assumptions or [])
         sub_state = {k: v for k, v in state.items() if k not in ("messages", "todos", "structured_response", "jump_to")}
         sub_state["messages"] = [HumanMessage(brief)]
-        result = await self.reviewer.ainvoke(sub_state, {"configurable": {"ls_agent_type": "subagent"}})
-        known = {r.get("id") for r in state.get("semantic_validations") or []}
+        return sub_state, {r.get("id") for r in state.get("semantic_validations") or []}
+
+    def _run_review(self, state) -> list[dict[str, Any]] | Exception:
+        """Run the semantic-validator on the submission: its new review records, or the exception it raised."""
+        sub_state, known = self._review_input(state)
+        try:
+            result = self.reviewer.invoke(sub_state, _REVIEW_RUN_CONFIG)
+        except Exception as exc:  # noqa: BLE001 — a failed review must not end the agent's run
+            logger.warning("Review on submit failed: %s", exc, exc_info=True)
+            return exc
         return [r for r in result.get("semantic_validations") or [] if r.get("id") not in known]
+
+    async def _arun_review(self, state) -> list[dict[str, Any]] | Exception:
+        sub_state, known = self._review_input(state)
+        try:
+            result = await self.reviewer.ainvoke(sub_state, _REVIEW_RUN_CONFIG)
+        except Exception as exc:  # noqa: BLE001 — a failed review must not end the agent's run
+            logger.warning("Review on submit failed: %s", exc, exc_info=True)
+            return exc
+        return [r for r in result.get("semantic_validations") or [] if r.get("id") not in known]
+
+    def _after_review(self, state, submission: ToolMessage, new: list[dict[str, Any]] | Exception) -> dict[str, Any]:
+        """The decision once the review on submit ran (or failed to run)."""
+        # A review of this SQL already failed this turn (raised, or ended without a verdict): failing again accepts the
+        # answer as not validated, so a reviewer that keeps failing can't trap the agent in submit → fail → submit
+        sql = normalize_sql(state["structured_response"].sql)
+        failed_before = any(r.get("verdict") == "error" and r.get("sql") == sql
+                            for r in state.get("semantic_validations") or [])
+        if isinstance(new, Exception):  # the reviewer raised (model error, timeout, ...)
+            record = {"id": uuid.uuid4().hex, "verdict": "error", "sql": sql, "issues": [],
+                      "reason": f"{_REVIEW_RAISED}: {type(new).__name__}: {new}"[:300]}
+            if failed_before:
+                return {"semantic_validations": [record]}
+            return self._refuse(submission, REVIEW_ERROR) | {"semantic_validations": [record]}  # the agent resubmits
+        reviewed = {**state, "semantic_validations": [*(state.get("semantic_validations") or []), *new]}
+        decision = self._decide(reviewed, submission)
+        decision = {**(decision or {}), "semantic_validations": [*new, *((decision or {}).get("semantic_validations") or [])]}
+        if self._not_reviewed(decision):  # the reviewer ended without a verdict
+            if failed_before:
+                return {"semantic_validations": new}
+            decision = self._refuse(submission, REVIEW_FAILED_TO_RUN) | {"semantic_validations": new}  # resubmit
+        return decision
 
     @hook_config(can_jump_to=["model"])
     async def aafter_model(self, state, runtime) -> dict[str, Any] | None:
-        messages = state.get("messages") or []
-        submission = last_submission(messages)
+        submission = last_submission(state.get("messages") or [])
         if submission is None:
             return None
         decision = self._decide(state, submission)
         if self.reviewer is not None and self._not_reviewed(decision):
-            new = await self._review(state, state["structured_response"])
-            reviewed = {**state, "semantic_validations": [*(state.get("semantic_validations") or []), *new]}
-            decision = self._decide(reviewed, submission)
-            decision = {**(decision or {}), "semantic_validations": [*new, *((decision or {}).get("semantic_validations") or [])]}
-            if self._not_reviewed(decision):  # the reviewer ended without a verdict: say so, the agent can resubmit
-                decision = self._refuse(submission, REVIEW_FAILED_TO_RUN) | {"semantic_validations": new}
+            decision = self._after_review(state, submission, await self._arun_review(state))
         return self._with_other_calls(state, submission, decision)
 
 

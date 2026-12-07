@@ -344,7 +344,8 @@ async def test_on_demand_offers_the_reviewer_but_submit_only_needs_a_run(scripte
     assert _submit_results(state) == [ANSWER_RECEIVED]
     review = state["final_result"]["semantic_validation"]
     assert review["verdict"] == "not_validated" and review["reason"] == "no review of the final SQL"
-    assert "## Submitting (reviewed)" in _texts(main.seen[0])  # the same instructions as `always`
+    text = _texts(main.seen[0])
+    assert "## Before you submit (required)" in text and "## Submitting (reviewed)" not in text  # nothing reviews here
 
 
 @pytest.mark.asyncio
@@ -538,7 +539,25 @@ async def test_submit_requires_a_run_in_training_too(scripted_model):
 
 @pytest.mark.asyncio
 async def test_serving_and_training_show_the_model_the_same_prompt_and_tools(scripted_model, monkeypatch):
+    """The same prompt and tools, apart from the review instructions: serving reviews on submit, training doesn't."""
     from agent.config import settings
+    from deep_agent.validator.modes import (
+        ON_DEMAND_REVIEW_PROMPT,
+        ON_DEMAND_VALIDATOR_DESCRIPTION,
+        REVIEW_PROMPT,
+        VALIDATOR_DESCRIPTION,
+    )
+
+    def without_review_instructions(value):
+        if isinstance(value, str):
+            for text in (REVIEW_PROMPT, ON_DEMAND_REVIEW_PROMPT, VALIDATOR_DESCRIPTION, ON_DEMAND_VALIDATOR_DESCRIPTION):
+                value = value.replace(text, "<review instructions>")
+            return value
+        if isinstance(value, dict):
+            return {k: without_review_instructions(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [without_review_instructions(v) for v in value]
+        return value
 
     monkeypatch.setattr(settings, "DEEP_AGENT_SEMANTIC_VALIDATION", None)  # each mode's default reviewer setting
     worlds = {}
@@ -546,7 +565,8 @@ async def test_serving_and_training_show_the_model_the_same_prompt_and_tools(scr
         main = scripted_model(_execute(), _review(), _submit())
         await _run(main, scripted_model(_verdict("pass")), mode=None, run_mode=run_mode, thread=run_mode)
         worlds[run_mode] = (system_text(main.seen[0]), main.bound_tools[0])
-    assert worlds["serving"] == worlds["training"]
+    assert worlds["serving"] != worlds["training"]  # the review instructions differ ...
+    assert without_review_instructions(worlds["serving"]) == without_review_instructions(worlds["training"])  # ... only
 
 
 @pytest.mark.asyncio

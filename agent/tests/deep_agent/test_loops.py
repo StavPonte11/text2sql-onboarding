@@ -135,3 +135,67 @@ async def test_a_changed_call_runs(scripted_model):
                           _review(), _submit())
     await _run_with(run, main, scripted_model(_verdict("pass")))
     assert len(seen) == 2
+
+
+# ── a review on submit that fails to run ─────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_review_that_raises_is_refused_and_the_resubmit_is_reviewed(scripted_model, policy_model):
+    """The reviewer's model call fails: the run goes on (the agent resubmits), it doesn't end."""
+    from deep_agent.answer.middleware import REVIEW_ERROR
+
+    calls = []
+
+    def reviewer(messages):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("model server error 500")
+        return _verdict("pass")
+
+    main = scripted_model(_execute(), _submit(), _submit(call_id="s2"))
+    state = await _run(main, policy_model(reviewer))
+    assert _tool_texts(state, "submit_answer") == [REVIEW_ERROR, "Answer received."]
+    assert state["final_result"]["semantic_validation"]["verdict"] == "passed"
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_raises_twice_accepts_the_answer_as_not_validated(scripted_model, policy_model):
+    """A reviewer that keeps failing must not trap the agent in submit → error → submit."""
+    def reviewer(messages):
+        raise RuntimeError("model server error 500")
+
+    main = scripted_model(_execute(), _submit(), _submit(call_id="s2"))
+    state = await _run(main, policy_model(reviewer))
+    final = state["final_result"]
+    assert final["status"] == "matched"
+    assert final["semantic_validation"]["verdict"] == "not_validated"
+    assert "the review failed to run" in final["semantic_validation"]["reason"]
+
+
+# ── the sync path reviews on submit too ──────────────────────────────────────
+
+def test_the_sync_path_reviews_on_submit(scripted_model):
+    from tests.deep_agent.test_validator import _fake_trino
+
+    reviewer = scripted_model(_verdict("pass"))
+    agent = create_deep_agent(model=scripted_model(_execute(), _submit()), semantic_validation="always",
+                              validator_model=reviewer)
+    with _fake_trino():
+        state = agent.invoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "sync"}})
+    assert _tool_texts(state, "submit_answer") == ["Answer received."]
+    assert len(reviewer.seen) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_review_that_ends_without_a_verdict_twice_accepts_the_answer_as_not_validated(scripted_model, policy_model):
+    """The same rule when the reviewer runs but never gives a verdict (prose, then an empty reply)."""
+    from deep_agent.answer.middleware import REVIEW_FAILED_TO_RUN
+
+    def reviewer(messages):
+        return AIMessage("looks fine to me")  # never calls submit_verdict
+
+    main = scripted_model(_execute(), _submit(), _submit(call_id="s2"))
+    state = await _run(main, policy_model(reviewer))
+    assert _tool_texts(state, "submit_answer") == [REVIEW_FAILED_TO_RUN, "Answer received."]
+    final = state["final_result"]
+    assert final["status"] == "matched" and final["semantic_validation"]["verdict"] == "not_validated"
