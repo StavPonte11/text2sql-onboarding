@@ -158,6 +158,8 @@ After a successful execution, validate before answering:
   SELECT COUNT(*) FROM left_table l JOIN right_table r ON l.id = r.left_id WHERE <your_filter>
   ```
 - **Grain check** — does each result row represent the entity the user asked about?
+- **Shape check** — the rows are the answer, exactly as asked: a single value ("how many", "what is the total / the average") is one row with that value; two totals are one row with two columns. Don't wrap it as a report — no label/value rows, no supporting detail or per-entity rows beside a total, no list next to a count. Context and how you got there go in `explanation_he`, not in the rows.
+- **Missing-value check** — measured columns often hold a placeholder for "not recorded" (0, `''`, `'-'`; see the catalog's example values): leave it out of averages, minimums and "known / measured X" filters. `col <> 'X'` also drops NULLs — when "not X" should keep unknowns, use `col IS DISTINCT FROM 'X'` or `NOT EXISTS`. "For each X" shows every X, including those with no rows (as 0).
 - **Intent check** — translate your SQL back to plain language and compare it with the question, condition by condition: does every WHERE clause correspond to something the user said? Did you add or drop a condition? Is the GROUP BY at the right entity level? Are ties handled correctly (`RANK` vs `ROW_NUMBER` vs `LIMIT 1`)? Intent drift is a silent correctness killer.
 - **Sanity check** — does the magnitude make sense? ("500 orders from 3 regions" is plausible; "10,000 distinct customers from a 1,000-row table" is not.)
 

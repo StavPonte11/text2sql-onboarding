@@ -19,6 +19,7 @@ from deep_agent.answer.middleware import AnswerVerificationMiddleware, SubmitApp
 from deep_agent.answer.schema import TOOL_NAME, answer_schema, submission_strategy
 from deep_agent.context import DeepAgentContext, DeepAgentContextMiddleware
 from deep_agent.middleware.catalog import CatalogMiddleware
+from deep_agent.middleware.repeat_guard import RepeatedCallGuardMiddleware
 from deep_agent.middleware.tool_filter import BuiltinToolFilterMiddleware
 from deep_agent.prompts.registry import PromptLinkMiddleware, load_prompt, local_prompt
 from deep_agent.resources import build_resources
@@ -94,8 +95,11 @@ def create_deep_agent(
         return [ModelCallLimitMiddleware(run_limit=limit, exit_behavior="end")] if is_training else []
 
     subagents = [_general_purpose_subagent(call_limit())]
+    reviewer = None
     if has_reviewer:
-        subagents.append(validator_subagent(validator_model or llm, call_limit()))
+        validator = validator_subagent(validator_model or llm, call_limit())
+        subagents.append(validator)
+        reviewer = validator["runnable"] if review_required else None  # serving: submit_answer runs the review
 
     agent = create_harness_agent(
         model=llm,
@@ -110,8 +114,9 @@ def create_deep_agent(
             *call_limit(),
             AnswerVerificationMiddleware(has_reviewer),
             *([ReviewTurnMiddleware()] if has_reviewer else []),
-            SubmitApprovalMiddleware(review_required, settings.DEEP_AGENT_VALIDATOR_MAX_ROUNDS),
+            SubmitApprovalMiddleware(review_required, settings.DEEP_AGENT_VALIDATOR_MAX_ROUNDS, reviewer),
             BuiltinToolFilterMiddleware(),
+            RepeatedCallGuardMiddleware(),
         ],
         response_format=submission_strategy(answer_schema(clarifications_enabled, has_reviewer)),
         context_schema=DeepAgentContext,

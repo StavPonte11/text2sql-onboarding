@@ -127,20 +127,34 @@ async def test_submit_without_running_is_refused(scripted_model):
 
 
 @pytest.mark.asyncio
-async def test_submit_without_review_is_refused(scripted_model):
-    main = scripted_model(_execute(), _submit(), _review(), _submit(call_id="s2"))
-    state = await _run(main, scripted_model(_verdict("pass")))
-    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+async def test_submit_without_review_is_reviewed_on_submit(scripted_model):
+    """Serving: an unreviewed submission isn't refused — submit_answer runs the reviewer on it."""
+    reviewer = scripted_model(_verdict("pass"))
+    state = await _run(scripted_model(_execute(), _submit()), reviewer)
+    assert _submit_results(state) == [ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 1
     assert state["final_result"]["semantic_validation"]["verdict"] == "passed"
 
 
 @pytest.mark.asyncio
-async def test_sql_changed_after_review_is_refused(scripted_model):
-    main = scripted_model(_execute(), _execute(FIXED, "e2"), _review(), _submit(FIXED), _review(FIXED, "r2"),
-                          _submit(FIXED, "s2"))
+async def test_a_failed_review_on_submit_returns_its_issues(scripted_model):
+    reviewer = scripted_model(_verdict("fail", [ISSUE]), _verdict("pass", call_id="v2"))
+    main = scripted_model(_execute(), _submit(), _execute(FIXED, "e2"), _submit(FIXED, "s2"))
+    state = await _run(main, reviewer)
+    results = _submit_results(state)
+    assert results[0].startswith("Not submitted: the semantic-validator failed this SQL") and ISSUE["problem"] in results[0]
+    assert "it is reviewed when you submit" in results[0]
+    assert results[1] == ANSWER_RECEIVED and state["final_result"]["sql"] == FIXED
+
+
+@pytest.mark.asyncio
+async def test_sql_changed_after_review_is_reviewed_again(scripted_model):
+    """A pass for one SQL doesn't approve another: the changed SQL is reviewed when it is submitted."""
+    main = scripted_model(_execute(), _execute(FIXED, "e2"), _review(), _submit(FIXED))
     reviewer = scripted_model(_verdict("pass"), _verdict("pass", call_id="v2"))
     state = await _run(main, reviewer)
-    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+    assert _submit_results(state) == [ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 2
     assert state["final_result"]["sql"] == FIXED and state["final_result"]["semantic_validation"]["verdict"] == "passed"
 
 
@@ -184,11 +198,11 @@ async def test_review_limit_accepts_an_unreviewed_sql_as_not_validated(scripted_
 @pytest.mark.asyncio
 async def test_brief_without_a_sql_block_cannot_approve_anything(scripted_model):
     no_sql = _call("task", {"description": "please check my count query", "subagent_type": "semantic-validator"}, "r1")
-    main = scripted_model(_execute(), no_sql, _submit(), _review(call_id="r2"), _submit(call_id="s2"))
+    main = scripted_model(_execute(), no_sql, _submit())
     reviewer = scripted_model(_verdict("fail", [{"problem": "no SQL", "evidence": "-"}]), _verdict("pass", call_id="v2"))
     state = await _run(main, reviewer)
     assert "none was provided" in _texts(reviewer.seen[0])
-    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+    assert _submit_results(state) == [ANSWER_RECEIVED] and len(reviewer.seen) == 2  # approved by the review on submit
     assert state["final_result"]["semantic_validation"]["verdict"] == "passed"
 
 
@@ -330,7 +344,7 @@ async def test_on_demand_offers_the_reviewer_but_submit_only_needs_a_run(scripte
     assert _submit_results(state) == [ANSWER_RECEIVED]
     review = state["final_result"]["semantic_validation"]
     assert review["verdict"] == "not_validated" and review["reason"] == "no review of the final SQL"
-    assert "## Before you submit (required)" in _texts(main.seen[0])  # the same instructions as `always`
+    assert "## Submitting (reviewed)" in _texts(main.seen[0])  # the same instructions as `always`
 
 
 @pytest.mark.asyncio
@@ -505,11 +519,13 @@ async def test_training_offers_the_reviewer_on_demand_by_default(scripted_model,
     from agent.config import settings
 
     monkeypatch.setattr(settings, "DEEP_AGENT_SEMANTIC_VALIDATION", None)  # by mode
-    serving = await _run(scripted_model(_execute(), _submit(), AIMessage("done"), AIMessage("done")), mode=None,
-                         thread="s")
-    training = await _run(scripted_model(_execute(), _submit()), scripted_model(), mode=None, run_mode="training",
+    serving_reviewer = scripted_model(_verdict("pass"))
+    serving = await _run(scripted_model(_execute(), _submit()), serving_reviewer, mode=None, thread="s")
+    training_reviewer = scripted_model()
+    training = await _run(scripted_model(_execute(), _submit()), training_reviewer, mode=None, run_mode="training",
                           thread="t")
-    assert _submit_results(serving)[0] == NOT_REVIEWED          # serving: the reviewer is required
+    assert _submit_results(serving) == [ANSWER_RECEIVED] and len(serving_reviewer.seen) == 1  # serving: reviewed on submit
+    assert len(training_reviewer.seen) == 0
     assert _submit_results(training) == [ANSWER_RECEIVED]       # training: the model may skip it
 
 
@@ -678,12 +694,12 @@ async def test_execute_sent_with_submit_is_not_dropped(scripted_model):
 
 
 @pytest.mark.asyncio
-async def test_review_sent_with_submit_is_not_run_and_the_submit_is_refused(scripted_model):
+async def test_review_sent_with_submit_is_not_run_and_the_submit_is_reviewed(scripted_model):
     reviewer = scripted_model(_verdict("pass"))
-    main = scripted_model(_execute(), _together(_review(), _submit()), _review(call_id="r2"), _submit(call_id="s2"))
+    main = scripted_model(_execute(), _together(_review(), _submit()))
     state = await _run(main, reviewer)
-    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
-    assert len(reviewer.seen) == 1                           # the review sent with the submit never ran
+    assert _submit_results(state) == [ANSWER_RECEIVED]
+    assert len(reviewer.seen) == 1                           # only the review on submit ran, not the `task` call
     assert state["final_result"]["semantic_validation"]["verdict"] == "passed" and _unanswered(state) == []
 
 
@@ -708,16 +724,16 @@ def _reminders(state):
 
 
 @pytest.mark.asyncio
-async def test_an_approved_answer_written_as_text_again_gets_another_reminder(scripted_model):
-    """The live case: prose → reminder → submit refused (not reviewed) → review passes → prose again. The
-    review is real work since the first reminder, so a second reminder rescues the approved answer."""
-    main = scripted_model(_execute(), AIMessage("התשובה: 42 הזמנות"), _submit(), _review(),
-                          AIMessage("התשובה: 42 הזמנות"), _submit(call_id="s2"))
-    state = await _run(main, scripted_model(_verdict("pass")))
-    assert _submit_results(state) == [NOT_REVIEWED, ANSWER_RECEIVED]
+async def test_an_answer_written_as_text_again_after_a_failed_review_gets_another_reminder(scripted_model):
+    """prose → reminder → submit (reviewed on submit: fail) → prose again. The review is real work since the first
+    reminder, so a second reminder rescues the run; the agent disputes and its answer is accepted."""
+    main = scripted_model(_execute(), AIMessage("התשובה: 42 הזמנות"), _submit(), AIMessage("התשובה: 42 הזמנות"),
+                          _submit(call_id="s2", validation_response="הספירה נכונה"))
+    state = await _run(main, scripted_model(_verdict("fail", [ISSUE])))
+    assert _submit_results(state)[-1] == ANSWER_RECEIVED
     assert _reminders(state) == 2
     assert state["final_result"]["status"] == "matched"
-    assert state["final_result"]["semantic_validation"]["verdict"] == "passed"
+    assert state["final_result"]["semantic_validation"]["verdict"] == "disputed"
 
 
 @pytest.mark.asyncio
