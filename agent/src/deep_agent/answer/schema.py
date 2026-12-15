@@ -14,16 +14,16 @@ from deep_agent.run_mode import validation_for
 TOOL_NAME = "submit_answer"
 # Content of the tool message for an accepted submission (anything else there is an error or a review's feedback).
 ANSWER_RECEIVED = "Answer received."
-_SUBMIT_DOC = ("Submit your final answer. Call this exactly once, when you are done — it ends your work. Call it on "
-               "its own, not together with other tools in the same message.")
+_SUBMIT_DOC = ("Submit your final answer: the execution_id of the execute_trino_query run whose SQL and rows answer "
+               "the question. Call this exactly once, when you are done — it ends your work. Call it on its own, not "
+               "together with other tools in the same message.")
+_EXECUTION_ID = ("The execution_id of your final successful execute_trino_query run — copy it from that run's result "
+                 "(data.execution_id, e.g. \"ex_3fa91c\"). That run's SQL and rows are the answer. To answer with "
+                 "different SQL, run it first and submit its execution_id.")
 
 
 class _AnswerFields(BaseModel):
-    sql: str = Field(
-        min_length=1,
-        description="The exact final Trino SQL whose results answer the question — the same query you executed "
-                    "successfully with execute_trino_query.",
-    )
+    execution_id: str = Field(min_length=1, description=_EXECUTION_ID)
     explanation_he: str = Field(description="Brief Hebrew explanation of what the SQL does and what the result means.")
     assumptions: list[str] = Field(
         default_factory=list, description="Interpretation choices you made (in Hebrew), e.g. which column means 'city'."
@@ -40,11 +40,7 @@ SubmitAnswerWithClarification = create_model(
     TOOL_NAME,
     __base__=SubmitAnswer,
     __doc__=_SUBMIT_DOC,
-    sql=(str | None, Field(
-        default=None,
-        description="The exact final Trino SQL whose results answer the question — the same query you executed "
-                    "successfully with execute_trino_query. Null only when asking for clarification.",
-    )),
+    execution_id=(str | None, Field(default=None, description=_EXECUTION_ID + " Null only when asking for clarification.")),
     needs_clarification=(str | None, Field(
         default=None, description="If the question is ambiguous, the clarifying question to ask the user (Hebrew).",
     )),
@@ -53,7 +49,7 @@ SubmitAnswerWithClarification = create_model(
 
 _VALIDATION_RESPONSE = (str | None, Field(
     default=None,
-    description="Only when the semantic-validator failed this SQL and you submit it anyway: why it is correct "
+    description="Only when the semantic-validator failed this run's SQL and you submit it anyway: why it is correct "
                 "despite the review (Hebrew).",
 ))
 

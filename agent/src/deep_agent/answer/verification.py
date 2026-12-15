@@ -1,23 +1,24 @@
 """
 Binding the submitted answer to SQL that actually ran (final_result).
 
-The model finishes by calling the `submit_answer` tool (ToolStrategy structured output).
-AnswerVerificationMiddleware then binds it to evidence. `final_result.executed` says whether
-the final SQL ran and the rows shown are Trino's — it does NOT mean the answer was checked
-to be semantically correct.
+The model finishes by calling the `submit_answer` tool (ToolStrategy structured output) with the
+execution_id of the run that answers the question — it never retypes the SQL, so the answer is
+exactly what ran. AnswerVerificationMiddleware then binds it to that run. `final_result.executed`
+says whether the final SQL ran and the rows shown are Trino's — it does NOT mean the answer was
+checked to be semantically correct.
 
-- "matched":      answer.sql is a query that executed successfully in this turn (answers_with: the same SQL,
-                  sqlglot-normalised, or one that differs only in its outer LIMIT and provably returns the
-                  same rows) -> the result is that execution's: up to RESULT_MAX_ROWS rows and its total row
-                  count (every execution keeps them, while the model saw at most CONTEXT_MAX_ROWS)
-- "not_executed": the SQL never ran in this turn (SubmitApprovalMiddleware refuses such a submission,
-                  so this only marks a broken invariant)
+- "matched":      answer.execution_id is a successful execute_trino_query run of this turn -> the answer's SQL
+                  is that run's SQL and the result is its: up to RESULT_MAX_ROWS rows and its total row count
+                  (every execution keeps them, while the model saw at most CONTEXT_MAX_ROWS)
+- "not_executed": no run of this turn has that execution_id (SubmitApprovalMiddleware refuses such a
+                  submission, so this only marks a broken invariant)
 - "clarification": the model asked a clarifying question instead of answering
                   (only possible when DEEP_AGENT_CLARIFICATIONS_ENABLED is on)
 
 The result table shown to users is always built from Trino rows, never from model text.
 """
 
+import hashlib
 from typing import Any, Literal
 
 import sqlglot
@@ -32,10 +33,33 @@ from deep_agent.answer.schema import SubmitAnswer
 VerificationStatus = Literal["matched", "not_executed", "clarification", "no_answer"]
 
 
+def execution_id(sql: str) -> str:
+    """The id the model submits a run by: short, and derived from the SQL text it ran (the same SQL gets the same id,
+    so parallel runs need no shared counter; a re-run of it refers to its latest result)."""
+    return "ex_" + hashlib.sha1(clean_sql(sql).encode("utf-8")).hexdigest()[:6]
+
+
 def executed_query_record(submitted_sql: str, executed_sql: str, res: TrinoExecutionResult) -> dict[str, Any]:
-    """State entry for one successful execution (see DeepAgentRuntimeState.executed_queries): the SQL and its
-    result as the user would get it (up to RESULT_MAX_ROWS rows, total_rows, total_rows_exact, query_id)."""
-    return {"submitted_sql": clean_sql(submitted_sql), "executed_sql": executed_sql, **result_view(res)}
+    """State entry for one successful execution (see DeepAgentRuntimeState.executed_queries): its execution_id, the
+    SQL and its result as the user would get it (up to RESULT_MAX_ROWS rows, total_rows, total_rows_exact, query_id)."""
+    return {"execution_id": execution_id(submitted_sql), "submitted_sql": clean_sql(submitted_sql),
+            "executed_sql": executed_sql, **result_view(res)}
+
+
+def record_id(record: dict[str, Any]) -> str:
+    """A record's execution_id (records saved before ids existed get theirs from their SQL)."""
+    return record.get("execution_id") or execution_id(record["submitted_sql"])
+
+
+def find_execution(exec_id: str | None, executed: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The latest successful run of this turn with this execution_id, else None."""
+    if not exec_id:
+        return None
+    wanted = exec_id.strip().strip("\"'`").strip().lower()  # as copied: quotes, backticks or case around the id
+    for record in reversed(executed):
+        if record_id(record) == wanted:
+            return record
+    return None
 
 
 _NO_LIMIT = object()  # the outer LIMIT can't be compared (FETCH ... WITH TIES / PERCENT, a non-literal count)
@@ -112,12 +136,6 @@ def match_execution(answer_sql: str, executed: list[dict[str, Any]]) -> dict[str
     return None
 
 
-def differs_only_in_limit(sql: str, executed: list[dict[str, Any]]) -> bool:
-    """A query that differs from `sql` only in its outer LIMIT ran this turn (but with different rows)."""
-    body, _ = split_limit(sql)
-    return body is not None and any(split_limit(r["executed_sql"])[0] == body for r in executed)
-
-
 def _result_view(record: dict[str, Any]) -> dict[str, Any]:
     return {k: record[k] for k in ("columns", "rows", "total_rows", "total_rows_exact", "query_id")}
 
@@ -128,15 +146,16 @@ def verify_answer(answer: Any, executed: list[dict[str, Any]]) -> dict[str, Any]
         return {"status": "no_answer", "executed": False, "answer": None, "sql": None, "result": None, "error": None}
 
     base = {"answer": answer.model_dump(), "error": None}
-    if getattr(answer, "needs_clarification", None) or not answer.sql:
+    if getattr(answer, "needs_clarification", None) or not answer.execution_id:
         return {**base, "status": "clarification", "executed": False, "sql": None, "result": None}
 
-    record = match_execution(answer.sql, executed)
+    record = find_execution(answer.execution_id, executed)
     if record is None:
-        return {**base, "status": "not_executed", "executed": False, "sql": clean_sql(answer.sql), "result": None,
-                "error": "the submitted SQL did not run in this turn"}
-    # The SQL the model submitted (and the reviewer approved), with the rows of the run that returns them
-    return {**base, "status": "matched", "executed": True, "sql": clean_sql(answer.sql), "result": _result_view(record)}
+        return {**base, "status": "not_executed", "executed": False, "sql": None, "result": None,
+                "error": f"no run of this turn has execution_id {answer.execution_id}"}
+    # The run the model submitted: its SQL exactly as it ran (and as the reviewer saw it), and its rows
+    return {**base, "status": "matched", "executed": True, "execution_id": record_id(record),
+            "sql": record["submitted_sql"], "result": _result_view(record)}
 
 
 _VERDICTS = {"pass": "passed", "fail": "failed", "disputed": "disputed"}

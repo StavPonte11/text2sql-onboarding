@@ -19,14 +19,12 @@ from agent.utils import query_result
 from deep_agent.agent import create_deep_agent
 from deep_agent.answer.middleware import (
     NOT_REVIEWED,
-    NOT_RUN,
-    NOT_RUN_LIMIT,
     SKIPPED_ANSWERED,
     SKIPPED_WITH_SUBMIT,
 )
 from deep_agent.answer.render import render_markdown
 from deep_agent.answer.schema import ANSWER_RECEIVED, answer_schema
-from deep_agent.answer.verification import normalize_sql, validation_summary
+from deep_agent.answer.verification import execution_id, normalize_sql, validation_summary
 from deep_agent.observability import run_metrics
 from deep_agent.validator.reviewer import SubmitVerdict, parse_brief, review_request
 from tests.deep_agent.conftest import system_text
@@ -64,7 +62,9 @@ def _review(sql=SQL, call_id="r1", prose=""):
 
 
 def _submit(sql=SQL, call_id="s1", **extra):
-    return _call("submit_answer", {"sql": sql, "explanation_he": "מספר ההזמנות שנשלחו", "confidence": "high", **extra},
+    """Submit the run of `sql` — by its execution_id, as the model does."""
+    return _call("submit_answer", {"execution_id": execution_id(sql), "explanation_he": "מספר ההזמנות שנשלחו",
+                                   "confidence": "high", **extra},
                  call_id)
 
 
@@ -80,6 +80,15 @@ async def _run(main, reviewer=None, mode="always", question=QUESTION, thread="t"
 
 def _texts(messages):
     return "\n".join(m.text for m in messages)
+
+
+# Refusals of a submission that names no run of this turn (nothing ran yet / no run has that execution_id)
+NO_RUN_YET = "Not submitted: no query has run successfully in this turn"
+UNKNOWN_RUN = "Not submitted: no successful execute_trino_query run of this turn has execution_id"
+
+
+def _refused_then_accepted(results, refusal):
+    return len(results) == 2 and results[0].startswith(refusal) and results[1] == ANSWER_RECEIVED
 
 
 def _submit_results(state):
@@ -122,7 +131,7 @@ async def test_submit_without_running_is_refused(scripted_model):
     main = scripted_model(_review(), _submit(), _execute(), _review(call_id="r2"), _submit(call_id="s2"))
     reviewer = scripted_model(_verdict("pass"), _verdict("pass", call_id="v2"))
     state = await _run(main, reviewer)
-    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    assert _refused_then_accepted(_submit_results(state), NO_RUN_YET)
     assert state["final_result"]["status"] == "matched"
 
 
@@ -210,7 +219,7 @@ async def test_brief_without_a_sql_block_cannot_approve_anything(scripted_model)
 async def test_off_mode_still_requires_that_the_sql_ran(scripted_model):
     main = scripted_model(_submit(), _execute(), _submit(call_id="s2"))
     state = await _run(main, mode="off")
-    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    assert _refused_then_accepted(_submit_results(state), NO_RUN_YET)
     assert state["final_result"]["status"] == "matched"
     assert state["final_result"]["semantic_validation"] is None  # review off
 
@@ -235,7 +244,7 @@ async def test_reviewer_sees_context_rows_and_the_total(scripted_model, monkeypa
 
 # ── strict submit: no fallback ────────────────────────────────────────────────
 
-ANSWER_AS_TEXT = json.dumps({"sql": SQL, "explanation_he": "x", "confidence": "high"})
+ANSWER_AS_TEXT = json.dumps({"execution_id": execution_id(SQL), "explanation_he": "x", "confidence": "high"})
 
 
 @pytest.mark.asyncio
@@ -533,7 +542,7 @@ async def test_training_offers_the_reviewer_on_demand_by_default(scripted_model,
 @pytest.mark.asyncio
 async def test_submit_requires_a_run_in_training_too(scripted_model):
     state = await _run(scripted_model(_submit(), _execute(), _submit(call_id="s2")), mode="off", run_mode="training")
-    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]  # feedback, then accepted
+    assert _refused_then_accepted(_submit_results(state), NO_RUN_YET)  # feedback, then accepted
     assert state["final_result"]["status"] == "matched"
 
 
@@ -649,11 +658,13 @@ def test_a_count_that_stopped_proves_nothing():
 
 
 @pytest.mark.asyncio
-async def test_submitting_without_a_limit_that_cut_nothing_is_accepted_with_its_review(scripted_model):
-    """Ran and reviewed with LIMIT 10 (1 row came back); submitted without it: same rows, same review."""
-    main = scripted_model(_execute(f"{SQL} LIMIT 10"), _review(f"{SQL} LIMIT 10"), _submit(SQL))
-    state = await _run(main, scripted_model(_verdict("pass")))
-    assert _submit_results(state) == [ANSWER_RECEIVED]
+async def test_a_review_without_a_limit_that_cut_nothing_applies_to_the_run(scripted_model):
+    """Ran with LIMIT 10 (1 row came back), had the SQL reviewed without the LIMIT: same rows, so that review counts
+    for the run — submitting it is accepted without another review."""
+    reviewer = scripted_model(_verdict("pass"))
+    main = scripted_model(_execute(f"{SQL} LIMIT 10"), _review(SQL), _submit(f"{SQL} LIMIT 10"))
+    state = await _run(main, reviewer)
+    assert _submit_results(state) == [ANSWER_RECEIVED] and len(reviewer.seen) == 1
     final = state["final_result"]
     assert final["status"] == "matched" and final["result"]["rows"] == [[42]]
     assert final["semantic_validation"]["verdict"] == "passed" and final["semantic_validation"]["reviewed_final_sql"]
@@ -661,8 +672,8 @@ async def test_submitting_without_a_limit_that_cut_nothing_is_accepted_with_its_
 
 @pytest.mark.asyncio
 async def test_a_limit_that_cut_rows_needs_the_sql_run_as_submitted(scripted_model):
-    """LIMIT 10 returned 10 rows (maybe cut): submitting the SQL without it is refused with the reason; the agent
-    runs it as written, has it reviewed, and the user gets that run's rows."""
+    """Only LIMIT 10 ran (maybe cut): submitting the SQL without it names no run and is refused with the turn's
+    runs; the agent runs it as written, has it reviewed, and the user gets that run's rows."""
     def trino(sql, keep_rows, count_sql=None, count_limit=None, count_timeout_s=None, reuse_connection=False):
         n = 10 if sql.endswith("LIMIT 10") else 40
         return TrinoExecutionResult(success=True, rows=[[i] for i in range(n)], columns=["n"], row_count=n,
@@ -674,7 +685,8 @@ async def test_a_limit_that_cut_rows_needs_the_sql_run_as_submitted(scripted_mod
     agent = create_deep_agent(model=main, semantic_validation="always", validator_model=reviewer)
     with patch.object(query_result, "execute_query_counted", side_effect=trino):
         state = await agent.ainvoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "lim"}})
-    assert _submit_results(state) == [NOT_RUN_LIMIT, ANSWER_RECEIVED]
+    results = _submit_results(state)
+    assert _refused_then_accepted(results, UNKNOWN_RUN) and execution_id(f"{SQL} LIMIT 10") in results[0]
     final = state["final_result"]
     assert final["status"] == "matched" and final["result"]["total_rows"] == 40
 
@@ -706,7 +718,7 @@ async def test_execute_sent_with_submit_is_not_dropped(scripted_model):
     agent = create_deep_agent(model=main, semantic_validation="always", validator_model=scripted_model(_verdict("pass")))
     with patch.object(query_result, "execute_query_counted", side_effect=trino):
         state = await agent.ainvoke({"messages": [("user", QUESTION)]}, {"configurable": {"thread_id": "solo1"}})
-    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    assert _refused_then_accepted(_submit_results(state), NO_RUN_YET)
     skipped = [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"]
     assert skipped == [SKIPPED_WITH_SUBMIT]
     assert len(calls) == 1                                   # only the execute that came on its own ran
@@ -761,7 +773,8 @@ async def test_no_second_reminder_without_work_in_between(scripted_model):
     """A refused submit isn't progress: prose → reminder → refused submit → prose ends without a loop."""
     main = scripted_model(AIMessage("התשובה: 42"), _submit(), AIMessage("התשובה: 42"))
     state = await _run(main, scripted_model())
-    assert _submit_results(state) == [NOT_RUN]
+    results = _submit_results(state)
+    assert len(results) == 1 and results[0].startswith(NO_RUN_YET)
     assert _reminders(state) == 1
     assert state["final_result"]["status"] == "no_answer"
 
@@ -783,13 +796,13 @@ async def test_progress_reminders_are_serving_only(scripted_model):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("run_mode", ["serving", "training"])
-async def test_submit_alone_and_the_limit_rule_are_the_same_in_both_modes(scripted_model, run_mode):
-    """Environment rules, not rescue: a submit sent with another call is refused and the call answered 'not run';
-    a LIMIT that cut nothing counts as the same SQL — in serving and in training alike."""
-    main = scripted_model(_together(_execute(f"{SQL} LIMIT 10"), _submit()), _execute(f"{SQL} LIMIT 10", call_id="e2"),
-                          _submit(SQL, call_id="s2"))
+async def test_submit_alone_and_submit_by_run_are_the_same_in_both_modes(scripted_model, run_mode):
+    """Environment rules, not rescue: a submit sent with another call is refused (its run hasn't happened) and the
+    call answered 'not run'; then the run, submitted by its execution_id, is accepted — in serving and training."""
+    main = scripted_model(_together(_execute(f"{SQL} LIMIT 10"), _submit(f"{SQL} LIMIT 10")),
+                          _execute(f"{SQL} LIMIT 10", call_id="e2"), _submit(f"{SQL} LIMIT 10", call_id="s2"))
     state = await _run(main, mode="off", run_mode=run_mode, thread=run_mode)
-    assert _submit_results(state) == [NOT_RUN, ANSWER_RECEIVED]
+    assert _refused_then_accepted(_submit_results(state), NO_RUN_YET)
     assert [m.text for m in state["messages"] if m.type == "tool" and m.tool_call_id == "e1"] == [SKIPPED_WITH_SUBMIT]
     assert state["final_result"]["status"] == "matched" and _unanswered(state) == []
 
@@ -800,7 +813,8 @@ async def test_calls_answered_not_run_are_not_work_for_another_reminder(scripted
     then ends the run instead of earning another reminder (no reminder loop)."""
     main = scripted_model(AIMessage("התשובה: 42"), _together(_execute(), _submit()), AIMessage("התשובה: 42"))
     state = await _run(main, scripted_model(), mode="off", thread="noloop")
-    assert _submit_results(state) == [NOT_RUN]
+    results = _submit_results(state)
+    assert len(results) == 1 and results[0].startswith(NO_RUN_YET)
     assert _reminders(state) == 1 and state["final_result"]["status"] == "no_answer"
 
 
@@ -812,8 +826,9 @@ def test_a_non_integer_limit_is_not_comparable():
 
 
 @pytest.mark.asyncio
-async def test_the_answer_shows_the_sql_the_model_submitted(scripted_model):
-    """A LIMIT that cut nothing: the rows come from the run, the SQL shown is the one submitted and reviewed."""
-    main = scripted_model(_execute(SQL), _review(f"{SQL} LIMIT 50"), _submit(f"{SQL} LIMIT 50"))
+async def test_the_answer_shows_the_sql_exactly_as_it_ran(scripted_model):
+    """The submitted run's SQL is shown as it ran (never a retyped copy); a review of it with a LIMIT that cuts
+    nothing still counts as its review."""
+    main = scripted_model(_execute(SQL), _review(f"{SQL} LIMIT 50"), _submit(SQL))
     state = await _run(main, scripted_model(_verdict("pass")))
-    assert state["final_result"]["status"] == "matched" and state["final_result"]["sql"] == f"{SQL} LIMIT 50"
+    assert state["final_result"]["status"] == "matched" and state["final_result"]["sql"] == SQL

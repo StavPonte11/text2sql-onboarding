@@ -9,13 +9,13 @@ from agent.utils import query_result
 from deep_agent.agent import create_deep_agent
 from deep_agent.answer.render import render_markdown
 from deep_agent.answer.schema import SubmitAnswer, answer_schema
-from deep_agent.answer.verification import normalize_sql, verify_answer
+from deep_agent.answer.verification import execution_id, normalize_sql, verify_answer
 from tests.deep_agent.conftest import system_text
 from tests.trino_fakes import counted
 
 EXECUTED = "SELECT COUNT(DISTINCT flight_id) AS flights FROM \"postgres\".\"public\".\"flights_table\" WHERE launch_country = 'France'"
-# Same query as the model might restate it: different whitespace/case and a trailing semicolon.
-RESTATED = "select count(distinct flight_id) as flights\nfrom \"postgres\".\"public\".\"flights_table\"\nwhere launch_country = 'France';"
+# The model submits the run by its execution_id (from the run's result); it never retypes the SQL.
+EXEC_ID = execution_id(EXECUTED)
 
 
 def _trino(rows):
@@ -31,7 +31,7 @@ def _policy(final_args, content=""):
     return policy
 
 
-ANSWER = {"sql": RESTATED, "explanation_he": "סופרת טיסות ייחודיות שהמריאו מצרפת", "assumptions": ["טיסה = flight_id"],
+ANSWER = {"execution_id": EXEC_ID, "explanation_he": "סופרת טיסות ייחודיות שהמריאו מצרפת", "assumptions": ["טיסה = flight_id"],
           "confidence": "high"}
 
 
@@ -49,27 +49,27 @@ async def test_answer_is_bound_to_the_executed_query(policy_model):
 
     final = result["final_result"]
     assert final["status"] == "matched" and final["executed"] is True
-    assert final["sql"] == RESTATED.rstrip(";")         # the SQL the model submitted (cleaned); rows of the run
+    assert final["sql"] == EXECUTED and final["execution_id"] == EXEC_ID   # the run's SQL exactly as it ran
     assert final["result"]["rows"] == [[466]]           # rows from Trino, not model text
     assert final["answer"]["confidence"] == "high"
     assert trino.call_count == 1                        # the final SQL is not run again
     assert len(result["executed_queries"]) == 1
 
 
-@pytest.mark.parametrize("sql", ["SELECT COUNT(*) AS flights FROM \"postgres\".\"public\".\"flights_table\"",
-                                 "DELETE FROM \"postgres\".\"public\".\"flights_table\""], ids=["select", "delete"])
-def test_sql_that_never_ran_is_never_executed_or_shown(sql):
-    """submit_answer refuses such SQL (SubmitApprovalMiddleware); if it ever reached verification, nothing runs."""
-    answer = SubmitAnswer(sql=sql, explanation_he="הסבר", confidence="high")
+def test_a_run_that_never_happened_is_never_executed_or_shown():
+    """submit_answer refuses an unknown execution_id (SubmitApprovalMiddleware); if it ever reached verification,
+    nothing runs and no SQL is shown."""
+    answer = SubmitAnswer(execution_id="ex_000000", explanation_he="הסבר", confidence="high")
     with patch.object(query_result, "execute_query_counted") as run:
         final = verify_answer(answer, [])
     run.assert_not_called()
     assert final["status"] == "not_executed" and final["executed"] is False and final["result"] is None
+    assert final["sql"] is None
 
 
 @pytest.mark.asyncio
 async def test_clarification_path_when_enabled(policy_model):
-    ask = {"sql": None, "explanation_he": "", "confidence": "low", "needs_clarification": "האם הכוונה לנחיתות או להמראות?"}
+    ask = {"execution_id": None, "explanation_he": "", "confidence": "low", "needs_clarification": "האם הכוונה לנחיתות או להמראות?"}
     result, _ = await _run(policy_model, _policy(ask), [_trino([[466]])], clarifications=True)
 
     final = result["final_result"]
@@ -106,7 +106,10 @@ def test_render_reports_failed_final_sql():
 
 
 def test_normalize_sql_equivalence():
-    assert normalize_sql(EXECUTED) == normalize_sql(RESTATED)
+    """Still used to match reviews to runs: whitespace, keyword case and a trailing semicolon don't matter."""
+    restated = ("select count(distinct flight_id) as flights\nfrom \"postgres\".\"public\".\"flights_table\"\n"
+                "where launch_country = 'France';")
+    assert normalize_sql(EXECUTED) == normalize_sql(restated)
     assert normalize_sql("```sql\nSELECT 1;\n```") == normalize_sql("select 1")
     assert normalize_sql("SELECT 1") != normalize_sql("SELECT 2")
     assert normalize_sql("SELECT a -- pick a\nFROM t") == normalize_sql("SELECT /* other */ a FROM t")
@@ -118,17 +121,17 @@ def test_verify_without_structured_answer():
 
 def test_answer_schema_requires_explanation_and_confidence():
     with pytest.raises(ValueError):
-        SubmitAnswer(sql="SELECT 1")
+        SubmitAnswer(execution_id="ex_1")
 
 
 def test_clarifications_are_off_by_default():
     schema = answer_schema()
     assert schema.__name__ == "submit_answer"
     assert "needs_clarification" not in schema.model_fields
-    assert schema.model_fields["sql"].is_required()          # the model must always commit to a SQL answer
+    assert schema.model_fields["execution_id"].is_required()  # the model must always commit to a run
     enabled = answer_schema(True)
     assert enabled.__name__ == "submit_answer"             # same tool name either way
-    assert "needs_clarification" in enabled.model_fields and not enabled.model_fields["sql"].is_required()
+    assert "needs_clarification" in enabled.model_fields and not enabled.model_fields["execution_id"].is_required()
 
 
 @pytest.mark.asyncio
@@ -185,7 +188,7 @@ async def test_answer_written_as_json_text_is_recovered(policy_model, wrap):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", [
     "סיימתי, התשובה היא 466",                                  # prose, not an answer object
-    '{"sql": "SELECT 1"}',                                    # JSON, but missing required fields
+    '{"execution_id": "ex_1"}',                               # JSON, but missing required fields
     '{"explanation_he": "x", "confidence": "high"',           # broken JSON
 ], ids=["prose", "invalid-schema", "broken-json"])
 async def test_text_that_is_not_a_valid_answer_is_not_recovered(policy_model, text):
@@ -201,9 +204,9 @@ async def test_a_real_tool_call_is_not_marked_recovered(policy_model):
     assert result["final_result"]["recovered_from_text"] is False
 
 
-def test_sql_is_required():
+def test_execution_id_is_required():
     with pytest.raises(ValueError):
-        SubmitAnswer(sql="", explanation_he="x", confidence="low")
+        SubmitAnswer(execution_id="", explanation_he="x", confidence="low")
 
 
 @pytest.mark.asyncio
