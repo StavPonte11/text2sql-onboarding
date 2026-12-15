@@ -213,7 +213,7 @@ Before writing SQL in these areas, read the skill with `read_file`: `temporal-an
 ## Final Answer
 
 When you have the answer, stop calling other tools and finish by calling `submit_answer` exactly once:
-- `sql` — the exact final SQL you executed successfully with `execute_trino_query` (it is checked against your executions)
+- `execution_id` — the `execution_id` of your final successful `execute_trino_query` run, copied from its result: that run's SQL and rows are the answer (you don't retype the SQL; to answer with different SQL, run it first)
 - `explanation_he` — a brief Hebrew explanation of what the SQL does and what the result means
 - `assumptions` — interpretation choices you made (Hebrew)
 - `confidence` — high / medium / low

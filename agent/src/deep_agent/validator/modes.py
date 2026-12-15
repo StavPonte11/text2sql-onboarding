@@ -43,10 +43,8 @@ REVIEW_PROMPT = """
 ## Submitting (reviewed)
 
 1. The final SQL must have run successfully with `execute_trino_query` in this turn — check its rows.
-2. Call `submit_answer` with exactly that SQL and your assumptions. The `semantic-validator` reviews SQL it hasn't seen before the answer is accepted — you don't need to call it yourself.
-3. Pass → your answer is delivered. Fail → you get its issues: fix the SQL, run it, and submit again; if you are sure the reviewer is wrong, submit the same SQL with `validation_response` explaining why. Needs check → run exactly the checks it names with `execute_trino_query`, then submit again (the review sees their results).
-
-`submit_answer` is refused for SQL that hasn't run successfully in this turn.
+2. Call `submit_answer` with that run's `execution_id` (from its result) and your assumptions. The `semantic-validator` reviews SQL it hasn't seen before the answer is accepted — you don't need to call it yourself.
+3. Pass → your answer is delivered. Fail → you get its issues: fix the SQL, run it, and submit the new run's `execution_id`; if you are sure the reviewer is wrong, submit the same `execution_id` with `validation_response` explaining why. Needs check → run exactly the checks it names with `execute_trino_query`, then submit the same `execution_id` again (the review sees their results).
 """
 
 # Appended instead when the reviewer is optional (on_demand): the agent asks for the review itself.
@@ -55,9 +53,7 @@ ON_DEMAND_REVIEW_PROMPT = """
 
 1. The final SQL must have run successfully with `execute_trino_query` in this turn — check its rows.
 2. Ask the `semantic-validator` to review it: `task` with subagent_type `semantic-validator`, the SQL in a ```sql block and your assumptions as `- ` lines.
-3. Pass → call `submit_answer` with exactly that SQL (after any change, have it reviewed again before submitting). Fail → fix the SQL and repeat 1–2; if you are sure the reviewer is wrong, you may submit the same SQL with `validation_response` explaining why. Needs check → run exactly the checks it names with `execute_trino_query`, then ask for review again (it sees their results).
-
-`submit_answer` is refused for SQL that hasn't run successfully in this turn.
+3. Pass → call `submit_answer` with that run's `execution_id` (after any change, run it and have it reviewed again before submitting). Fail → fix the SQL and repeat 1–2; if you are sure the reviewer is wrong, you may submit the same `execution_id` with `validation_response` explaining why. Needs check → run exactly the checks it names with `execute_trino_query`, then ask for review again (it sees their results).
 """
 
 

@@ -92,6 +92,9 @@ def execute_trino_query(sql: str, runtime: Runtime = None) -> str | Command:
     large results are counted only up to a limit (data.total_rows_exact is then false). Don't add a
     LIMIT just to see fewer rows; write LIMIT only when the answer itself needs it (e.g. a top N).
 
+    A successful query's result has data.execution_id: to answer with this run, submit_answer takes
+    that id (its SQL and rows are then the answer — you never retype the SQL).
+
     On failure, error carries Trino's own error, unmodified:
     - error.name: Trino's error code (e.g. SYNTAX_ERROR, COLUMN_NOT_FOUND, TYPE_MISMATCH,
       EXPRESSION_NOT_AGGREGATE, DIVISION_BY_ZERO)
@@ -112,12 +115,15 @@ def execute_trino_query(sql: str, runtime: Runtime = None) -> str | Command:
     failure, res = _execute(guarded.sql)
     if res is None:
         return failure
-    content = ok(_shown(res, settings.CONTEXT_MAX_ROWS))
+    shown = _shown(res, settings.CONTEXT_MAX_ROWS)
     if not guarded.is_query or runtime is None or not runtime.tool_call_id:
-        return content
-    # Record the successful execution so the final answer can be bound to it (deep_agent.answer.verification).
+        return ok(shown)
+    # Record the successful execution so the final answer can be bound to it by its id
+    # (deep_agent.answer.verification).
+    record = executed_query_record(sql, guarded.sql, res)
+    content = ok({"execution_id": record["execution_id"], **shown})
     return Command(update={
-        "executed_queries": [executed_query_record(sql, guarded.sql, res)],
+        "executed_queries": [record],
         "messages": [ToolMessage(content=content, tool_call_id=runtime.tool_call_id, name="execute_trino_query")],
     })
 

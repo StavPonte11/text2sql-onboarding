@@ -26,9 +26,9 @@ from pydantic import BaseModel
 from deep_agent.answer.schema import ANSWER_RECEIVED, TOOL_NAME, last_submission
 from deep_agent.answer.verification import (
     answers_with,
-    differs_only_in_limit,
-    match_execution,
+    find_execution,
     normalize_sql,
+    record_id,
     validation_summary,
     verify_answer,
 )
@@ -131,8 +131,9 @@ class SubmitReminderMiddleware(AgentMiddleware):
         reviews = state.get("semantic_validations") or []
         if self.tool_name == TOOL_NAME and reviews and reviews[-1].get("verdict") == "fail":
             return (f"You stopped without calling `{self.tool_name}`, after the semantic-validator failed your SQL. "
-                    "Fix the SQL for the issues it found (run it, then submit it again — it is reviewed again), or — if you are sure "
-                    f"it is right — call `{self.tool_name}` with the same SQL and `validation_response` explaining why.")
+                    "Fix the SQL for the issues it found (run it, then submit the new run's execution_id — it is reviewed "
+                    f"again), or — if you are sure it is right — call `{self.tool_name}` with the same execution_id and "
+                    "`validation_response` explaining why.")
         return (f"You stopped without calling `{self.tool_name}`. Your work is delivered only through "
                 f"`{self.tool_name}` — call it now with your result.")
 
@@ -170,21 +171,27 @@ def submit_fallback(tool_name: str, strict: bool = False) -> list[AgentMiddlewar
     return [AnswerRecoveryMiddleware(), SubmitReminderMiddleware(tool_name)]
 
 
-NOT_RUN = ("Not submitted: this SQL has not run successfully in this turn. Run it with execute_trino_query, check "
-           "its rows, have the semantic-validator review it, then submit it.")
-NOT_RUN_LIMIT = ("Not submitted: this exact SQL has not run in this turn. A query that differs from it only in its "
-                 "LIMIT ran, but with that LIMIT the rows differ (or can't be shown to be the same). Run this SQL "
-                 "exactly as you submit it with execute_trino_query, check its rows, have the semantic-validator "
-                 "review it, then submit it.")
-NOT_REVIEWED = ("Not submitted: the semantic-validator has not reviewed this exact SQL (a SQL that passed review "
-                "and was then changed counts as not reviewed; formatting differences don't matter). Submit exactly the "
-                "SQL that passed, or send this one to the semantic-validator (task) — the SQL in a ```sql block and "
-                "your assumptions as '- ' lines — and submit after a pass.")
+NOT_REVIEWED = ("Not submitted: the semantic-validator has not reviewed this run's SQL. Send it to the "
+                "semantic-validator (task) — the SQL in a ```sql block and your assumptions as '- ' lines — and submit "
+                "its execution_id after a pass.")
+_LISTED_RUNS = 8  # the latest runs listed when an unknown execution_id is submitted
+
+
+def _unknown_execution_text(exec_id: str, executed: list[dict[str, Any]]) -> str:
+    """Refusal for an execution_id no run of this turn has: which ids exist, so the agent can pick the right one."""
+    if not executed:
+        return ("Not submitted: no query has run successfully in this turn. Run the SQL that answers the question "
+                "with execute_trino_query, check its rows, then submit its execution_id.")
+    runs = "\n".join(f"- {record_id(r)}: {' '.join(r['submitted_sql'].split())[:120]}" for r in executed[-_LISTED_RUNS:])
+    return (f"Not submitted: no successful execute_trino_query run of this turn has execution_id \"{exec_id}\". "
+            "Submit the execution_id from the result of the run whose rows answer the question (to answer with other "
+            f"SQL, run it first). This turn's successful runs, latest last:\n{runs}")
 
 
 def _checks_text(checks: list[str], auto: bool = False) -> str:
     listed = "\n".join(f"- {c}" for c in checks)
-    then = ("then submit the SQL again — it is reviewed again and the review sees the checks' results." if auto else
+    then = ("then submit the same execution_id again — it is reviewed again and the review sees their results. "
+            "Submitting it again without running them delivers the answer as not validated." if auto else
             "then ask the semantic-validator to review the SQL again (it will see the checks' results).")
     return ("Not submitted: the semantic-validator asks for these checks before it can decide:\n" f"{listed}\n\n"
             f"Run them with execute_trino_query, {then}")
@@ -192,17 +199,26 @@ def _checks_text(checks: list[str], auto: bool = False) -> str:
 
 def _failed_text(issues: list[dict[str, str]], auto: bool = False) -> str:
     listed = "\n".join(f"{n}. {i['problem']}\n   Evidence: {i['evidence']}" for n, i in enumerate(issues, 1))
-    fix = ("Fix it (run the corrected SQL, then submit it — it is reviewed when you submit)" if auto else
-           "Fix it (run it, have it reviewed, submit)")
+    if not auto:
+        return ("Not submitted: the semantic-validator failed this SQL:\n" f"{listed}\n\n"
+                "Fix it (run it, have it reviewed, submit), or — if you are sure it is right — submit the same "
+                "execution_id with `validation_response` explaining why.")
     return ("Not submitted: the semantic-validator failed this SQL:\n" f"{listed}\n\n"
-            f"{fix}, or — if you are sure it is right — submit the same SQL with `validation_response` explaining why.")
+            "Fix it (run the corrected SQL, then submit its execution_id — it is reviewed when you submit), or — if "
+            "you are sure it is right — submit the same execution_id with `validation_response` explaining why. "
+            "Submitting the same execution_id again without `validation_response` delivers it to the user as "
+            "disputed, with these issues shown.")
 
 
 _REVIEWED = ("pass", "fail", "needs_check")  # verdicts of a completed review
-REVIEW_FAILED_TO_RUN = ("Not submitted: the semantic-validator was run on this SQL but returned no verdict. Submit it "
-                        "again to have it reviewed again.")
-REVIEW_ERROR = ("Not submitted: the semantic-validator could not review this SQL (it failed to run). Submit it again to "
-                "have it reviewed.")
+REVIEW_FAILED_TO_RUN = ("Not submitted: the semantic-validator was run on this SQL but returned no verdict. Submit the "
+                        "same execution_id again to have it reviewed again.")
+REVIEW_ERROR = ("Not submitted: the semantic-validator could not review this SQL (it failed to run). Submit the same "
+                "execution_id again to have it reviewed.")
+# A refusal names the review it reports (ToolMessage.artifact, not shown to the model), so a resubmission that
+# changes nothing is recognised exactly
+_REFUSED_FOR = "refused_for_review"
+RESUBMITTED_UNCHANGED = "submitted again unchanged after the semantic-validator failed it"
 _REVIEW_RUN_CONFIG = {"configurable": {"ls_agent_type": "subagent"}}  # as deepagents' `task` runs a subagent
 _REVIEW_RAISED = "the review failed to run"
 
@@ -221,18 +237,20 @@ def _other_calls(messages: list, submission: ToolMessage) -> list[dict[str, Any]
 
 
 class SubmitApprovalMiddleware(AgentMiddleware):
-    """Accept submit_answer only when the SQL has both approvals — recorded before the submit.
+    """Accept submit_answer only when the run it names has both approvals.
 
-    1. ran: a successful execute_trino_query in this turn returned this SQL's rows — the same SQL, or one that
-       differs only in its outer LIMIT with provably the same rows (verification.answers_with)
-    2. reviewed (when review is required): the latest semantic-validator verdict for this SQL (or one returning
-       the same rows) is a pass —
+    1. ran: the submission names a run by its execution_id — a successful execute_trino_query of this turn. The
+       SQL is never retyped, so the answer is exactly what ran; an unknown id is refused with the turn's runs.
+    2. reviewed (when review is required): the latest semantic-validator verdict for that run's SQL (or one
+       returning the same rows, verification.answers_with) is a pass —
        or a fail and the agent gives `validation_response` (a dispute, recorded and shown to the user).
-       A needs_check verdict is not a pass: the agent runs the checks and asks for review again.
+       With a reviewer (serving), SQL that wasn't reviewed is reviewed here, on submit; so is SQL whose review
+       asked for checks once queries have run since (the new review sees their results).
        If DEEP_AGENT_VALIDATOR_MAX_ROUNDS reviews already ran this turn, the SQL is accepted as not validated.
 
-    It only looks the records up; the judging happened before (the execution, the reviewer). A refused
-    submission's tool message says why and the model is sent back.
+    A refused submission's tool message says why and the model is sent back. No refusal repeats: submitting
+    the same run again with nothing new delivers it — disputed after a fail, not validated after checks that
+    weren't run — rather than looping on the same refusal.
 
     submit_answer must come alone. LangChain takes it inside the model step, so other tool calls in the same
     message would otherwise be dropped unanswered. They are never run, and each gets a tool message saying so:
@@ -248,10 +266,24 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         self.auto = reviewer is not None
 
     @staticmethod
-    def _refuse(submission: ToolMessage, reason: str) -> dict[str, Any]:
+    def _refuse(submission: ToolMessage, reason: str, review: dict[str, Any] | None = None) -> dict[str, Any]:
         refusal = ToolMessage(content=reason, tool_call_id=submission.tool_call_id, name=submission.name,
-                              id=submission.id)  # same id: replaces "Answer received."
+                              id=submission.id,  # same id: replaces "Answer received."
+                              artifact={_REFUSED_FOR: review["id"]} if review else None)
         return {"messages": [refusal], "structured_response": None, "jump_to": "model"}
+
+    @staticmethod
+    def _refused_before(state, review: dict[str, Any]) -> bool:
+        """A submission this turn was already refused for this review — this one comes after it, with nothing new."""
+        return any(isinstance(m, ToolMessage) and m.name == TOOL_NAME and (m.artifact or {}).get(_REFUSED_FOR) == review["id"]
+                   for m in current_turn(state.get("messages") or []))
+
+    @staticmethod
+    def _submitted(state) -> tuple[Any, list[dict[str, Any]], dict[str, Any] | None]:
+        """The submitted answer, this turn's successful runs, and the run it names (None: no such run)."""
+        answer = state.get("structured_response")
+        executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
+        return answer, executed, find_execution(getattr(answer, "execution_id", None), executed)
 
     @hook_config(can_jump_to=["model"])
     def after_model(self, state, runtime) -> dict[str, Any] | None:
@@ -278,34 +310,48 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         return merged
 
     def _decide(self, state, submission: ToolMessage) -> dict[str, Any] | None:
-        """The approval checks for the submission: None = accepted (or not ours to judge), else the state update."""
-        answer = state.get("structured_response")
+        """The approval checks for the submission: None = accepted (or not ours to judge), else the state update.
+
+        Every refusal can be answered once: the agent changes something (another run, the checks, a dispute) and
+        it is decided again, or it submits the same run again with nothing new — then it is delivered with an
+        honest label (disputed after a fail, not validated after unrun checks) instead of the same refusal again.
+        """
+        answer, executed, record = self._submitted(state)
         if submission.text != ANSWER_RECEIVED or answer is None:
             return None
-        if getattr(answer, "needs_clarification", None) or not answer.sql:
+        if getattr(answer, "needs_clarification", None) or not answer.execution_id:
             return None
-        executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
-        record = match_execution(answer.sql, executed)
         if record is None:
-            return self._refuse(submission, NOT_RUN_LIMIT if differs_only_in_limit(answer.sql, executed) else NOT_RUN)
-        sql = normalize_sql(answer.sql)
+            return self._refuse(submission, _unknown_execution_text(answer.execution_id, executed))
+        sql = normalize_sql(record["submitted_sql"])
         records = list(state.get("semantic_validations") or [])
         reviews = [r for r in records if r["verdict"] in _REVIEWED
                    and (r.get("sql") == sql or answers_with(r.get("sql"), record))]
-        failed = bool(reviews) and reviews[-1]["verdict"] == "fail"
+        latest = reviews[-1] if reviews else None
+        failed = latest is not None and latest["verdict"] == "fail"
         dispute = (
             {"semantic_validations": [{"id": uuid.uuid4().hex, "verdict": "disputed", "sql": sql,
-                                       "issues": reviews[-1]["issues"], "response": answer.validation_response}]}
+                                       "issues": latest["issues"], "response": answer.validation_response}]}
             if failed and getattr(answer, "validation_response", None) else None
         )
         if not self.require_review:
             return dispute  # on demand: submit is accepted either way; a disputed fail is still recorded
-        if reviews and reviews[-1]["verdict"] == "pass":
+        if latest is not None and latest["verdict"] == "pass":
             return None
-        if reviews and reviews[-1]["verdict"] == "needs_check":
-            return self._refuse(submission, _checks_text(reviews[-1].get("checks") or [], self.auto))
+        if latest is not None and latest["verdict"] == "needs_check":
+            if self.auto and len(executed) > latest.get("after_execution", len(executed)):
+                return self._refuse(submission, NOT_REVIEWED)  # queries ran since the checks were asked: review again
+            if self._refused_before(state, latest):
+                return None  # submitted again without running them: delivered as not validated (checks pending)
+            return self._refuse(submission, _checks_text(latest.get("checks") or [], self.auto), latest)
         if failed:
-            return dispute or self._refuse(submission, _failed_text(reviews[-1]["issues"], self.auto))
+            if dispute:
+                return dispute
+            if self.auto and self._refused_before(state, latest):  # insists, unchanged: delivered as disputed
+                return {"semantic_validations": [{"id": uuid.uuid4().hex, "verdict": "disputed", "sql": sql,
+                                                  "issues": latest["issues"], "response": None,
+                                                  "reason": RESUBMITTED_UNCHANGED}]}
+            return self._refuse(submission, _failed_text(latest["issues"], self.auto), latest)
         done = sum(1 for r in records if r["verdict"] in _REVIEWED)
         if self.max_rounds is not None and done >= self.max_rounds:
             return {"semantic_validations": [{"id": uuid.uuid4().hex, "verdict": "skipped", "sql": sql, "issues": [],
@@ -318,9 +364,10 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         return isinstance(refusal, ToolMessage) and refusal.content == NOT_REVIEWED
 
     def _review_input(self, state) -> tuple[dict[str, Any], set]:
-        """The reviewer's input for the submitted SQL — what `task` would send — and the review ids known so far."""
-        answer = state["structured_response"]
-        brief = f"```sql\n{answer.sql}\n```\nAssumptions:\n" + "\n".join(f"- {a}" for a in answer.assumptions or [])
+        """The reviewer's input for the submitted run's SQL — what `task` would send — and the review ids known so far."""
+        answer, _, record = self._submitted(state)
+        brief = (f"```sql\n{record['submitted_sql']}\n```\nAssumptions:\n"
+                 + "\n".join(f"- {a}" for a in answer.assumptions or []))
         sub_state = {k: v for k, v in state.items() if k not in ("messages", "todos", "structured_response", "jump_to")}
         sub_state["messages"] = [HumanMessage(brief)]
         return sub_state, {r.get("id") for r in state.get("semantic_validations") or []}
@@ -348,7 +395,7 @@ class SubmitApprovalMiddleware(AgentMiddleware):
         """The decision once the review on submit ran (or failed to run)."""
         # A review of this SQL already failed this turn (raised, or ended without a verdict): failing again accepts the
         # answer as not validated, so a reviewer that keeps failing can't trap the agent in submit → fail → submit
-        sql = normalize_sql(state["structured_response"].sql)
+        sql = normalize_sql(self._submitted(state)[2]["submitted_sql"])
         failed_before = any(r.get("verdict") == "error" and r.get("sql") == sql
                             for r in state.get("semantic_validations") or [])
         if isinstance(new, Exception):  # the reviewer raised (model error, timeout, ...)
@@ -428,7 +475,7 @@ class AnswerVerificationMiddleware(AgentMiddleware):
     def after_agent(self, state, runtime) -> dict[str, Any] | None:
         executed = (state.get("executed_queries") or [])[state.get("turn_execution_start") or 0:]
         final = verify_answer(state.get("structured_response"), executed)
-        record = match_execution(final["sql"], executed) if final.get("executed") else None
+        record = find_execution(final.get("execution_id"), executed) if final.get("executed") else None
         final["recovered_from_text"] = any(
             (getattr(m, "additional_kwargs", None) or {}).get(RECOVERED_FLAG) for m in current_turn(state.get("messages") or [])
         )

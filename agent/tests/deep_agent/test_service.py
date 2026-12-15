@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage
 
 from agent.utils import query_result
 from deep_agent import service
+from deep_agent.answer.verification import execution_id
 from deep_agent.agent import create_deep_agent
 from deep_agent.service import StreamPublisher, run_deep_chat, to_response
 
@@ -18,8 +19,10 @@ OK = TrinoExecutionResult(success=True, rows=[[466]], columns=["orders"], row_co
 
 
 def _answer(sql=SQL, **extra):
+    """Submit the run of `sql` by its execution_id (None: no run, e.g. a clarifying question)."""
     return AIMessage("", tool_calls=[{"name": "submit_answer", "id": f"f{uuid.uuid4().hex[:4]}", "args": {
-        "sql": sql, "explanation_he": "סופר הזמנות שנשלחו", "confidence": "high", **extra}}])
+        "execution_id": execution_id(sql) if sql else None, "explanation_he": "סופר הזמנות שנשלחו",
+        "confidence": "high", **extra}}])
 
 
 def _policy(messages):
@@ -142,7 +145,7 @@ async def test_checkpoints_hold_only_plain_data(scripted_model, published, caplo
         await run_deep_chat(connection_id=89, query="q", thread_id="deep-t5", agent=agent)
     state = (await agent.aget_state({"configurable": {"thread_id": "deep-t5"}})).values
     assert state.get("structured_response") is None
-    assert state["final_result"]["answer"]["sql"] == SQL
+    assert state["final_result"]["sql"] == SQL and state["final_result"]["answer"]["execution_id"] == execution_id(SQL)
     assert "unregistered type" not in caplog.text
 
 
