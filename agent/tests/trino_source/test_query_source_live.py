@@ -48,7 +48,11 @@ def live_trino(monkeypatch):
     }.items():
         monkeypatch.setattr(settings, name, value)
     # Fixed row limits (a local .env may change them): they decide whether a count query follows.
-    for name, value in {"RESULT_MAX_ROWS": 1000, "CONTEXT_MAX_ROWS": 50, "ROW_COUNT_LIMIT": 100_000}.items():
+    for name, value in {
+        "RESULT_MAX_ROWS": 1000,
+        "CONTEXT_MAX_ROWS": 50,
+        "ROW_COUNT_LIMIT": 100_000,
+    }.items():
         monkeypatch.setattr(agent_settings, name, value)
     core_trino._drop_reusable_connection()
     yield
