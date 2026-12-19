@@ -13,6 +13,7 @@ import pytest
 import trino
 
 import agent  # noqa: F401
+from agent.config import settings as agent_settings
 from agent.utils.query_result import run_query
 from core import trino as core_trino
 from core.config import settings
@@ -46,6 +47,9 @@ def live_trino(monkeypatch):
         "TRINO_USER": "agent-test",
     }.items():
         monkeypatch.setattr(settings, name, value)
+    # Fixed row limits (a local .env may change them): they decide whether a count query follows.
+    for name, value in {"RESULT_MAX_ROWS": 1000, "CONTEXT_MAX_ROWS": 50, "ROW_COUNT_LIMIT": 100_000}.items():
+        monkeypatch.setattr(agent_settings, name, value)
     core_trino._drop_reusable_connection()
     yield
     core_trino._drop_reusable_connection()
@@ -82,14 +86,14 @@ def _tag() -> str:
         "SELECT n.name, r.name, '{tag}' AS c FROM nation n JOIN region r USING (regionkey) ORDER BY 1 LIMIT 3",
     ],
 )
-def test_the_query_is_recorded_as_jarvis_and_its_text_is_unchanged(template):
+def test_the_query_is_recorded_as_jarvis_and_its_text_is_unchanged(template) -> None:
     tag = _tag()
     sql = template.format(tag=tag)
     assert run_query(sql, reuse_connection=True).success
     assert [(source, text) for source, _, text in _history(tag)] == [("jarvis", sql)]
 
 
-def test_the_row_count_query_is_marked_too():
+def test_the_row_count_query_is_marked_too() -> None:
     tag = _tag()
     result = run_query(f"SELECT '{tag}' AS c FROM orders", keep_rows=2)
     assert result.total_rows > 2
@@ -98,7 +102,7 @@ def test_the_row_count_query_is_marked_too():
     assert {source for source, _, _ in history} == {"jarvis"}
 
 
-def test_a_failed_query_is_marked():
+def test_a_failed_query_is_marked() -> None:
     tag = _tag()
     assert not run_query(
         f"SELECT '{tag}', no_such_column FROM nation", reuse_connection=True
@@ -113,7 +117,7 @@ def test_a_failed_query_is_marked():
     assert [source for source, _, _ in _history(after)] == ["jarvis"]
 
 
-def test_the_deep_agent_query_and_validation_tools_are_marked():
+def test_the_deep_agent_query_and_validation_tools_are_marked() -> None:
     tag = _tag()
     assert json.loads(validate_sql.invoke({"sql": f"SELECT '{tag}'"}))["ok"]
     execute_trino_query.invoke({"sql": f"SELECT '{tag}' AS c"})
@@ -122,7 +126,7 @@ def test_the_deep_agent_query_and_validation_tools_are_marked():
     assert {source for source, _, _ in history} == {"jarvis"}
 
 
-def test_the_deep_agent_exploration_tools_are_marked(monkeypatch):
+def test_the_deep_agent_exploration_tools_are_marked(monkeypatch) -> None:
     user = _tag()  # these tools build their own SQL, so their queries are found by a user of their own
     monkeypatch.setattr(settings, "TRINO_USER", user)
     core_trino._drop_reusable_connection()
@@ -141,7 +145,7 @@ def test_the_deep_agent_exploration_tools_are_marked(monkeypatch):
     assert set(sources) == {"jarvis"}
 
 
-def test_a_manual_query_is_not_marked():
+def test_a_manual_query_is_not_marked() -> None:
     tag = _tag()
     cur = _manual_connection().cursor()
     cur.execute(f"SELECT '{tag}'")
