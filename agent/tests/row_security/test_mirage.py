@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 
+from agent.row_security.jeen_bindings import JeenBindings
 from agent.row_security.mirage import (
     MiragePolicyProvider,
     MirageSettings,
@@ -250,3 +251,111 @@ def test_against_the_team_mock():
         MirageSettings(base_url=os.environ["MIRAGE_MOCK_URL"], api_key=KEY), bindings
     ).policy_for("test@example.com")
     assert policy.tables == {TableName("memory", "default", "batteries"): TableRule()}
+
+
+class Jeen:
+    """GET /api/governance/bindings as jeen-metadata serves it (lib/security/data-bindings-api.ts)."""
+
+    def __init__(self):
+        self.status, self.requests = 200, []
+        self.body = {
+            "connection_id": 7,
+            "bindings": [
+                {
+                    "entity": "Events",
+                    "table": "memory.default.events",
+                    "point": {"lon": "lon", "lat": "lat"},
+                    "fields": {"region": "region"},
+                    "allow_unfiltered": False,
+                },
+                {
+                    "entity": "Units",
+                    "table": "memory.default.units",
+                    "fields": {},
+                    "allow_unfiltered": True,
+                },
+            ],
+        }
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.requests.append((self.path, self.headers.get("Authorization")))
+                self.send_response(outer.status)
+                self.end_headers()
+                self.wfile.write(
+                    outer.body
+                    if isinstance(outer.body, bytes)
+                    else json.dumps(outer.body).encode()
+                )
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+
+@pytest.fixture
+def jeen():
+    server = Jeen()
+    yield server
+    server.server.shutdown()
+
+
+def test_bindings_come_from_jeen_metadata(jeen, mirage):
+    mirage.users["a"] = {
+        "Units": permission(),
+        "Events": permission(filters=[{"type": "geo_area", "wkt": [NORTH]}]),
+    }
+    source = JeenBindings(jeen.url, "mcp_k", connection_id=7)
+    policy = MiragePolicyProvider(
+        MirageSettings(base_url=mirage.url, api_key=KEY), source
+    ).policy_for("a")
+    assert set(policy.tables) == {name("events"), name("units")}
+    assert jeen.requests == [
+        ("/api/governance/bindings?connection_id=7", "Bearer mcp_k")
+    ]
+
+
+def test_a_removed_binding_takes_effect_when_the_cache_expires(jeen, mirage):
+    mirage.users["a"] = {"Units": permission()}
+    now = [0.0]
+    cached = MiragePolicyProvider(
+        MirageSettings(base_url=mirage.url, api_key=KEY, cache_ttl_s=30),
+        JeenBindings(jeen.url, "k", connection_id=7),
+        clock=lambda: now[0],
+    )
+    assert name("units") in cached.policy_for("a").tables
+    jeen.body, now[0] = {"connection_id": 7, "bindings": []}, 31
+    assert cached.policy_for("a").tables == {}
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (503, {"error": "bindings_unavailable"}),
+        (401, {"error": "Invalid API key"}),
+        (200, b"<html>"),
+        (200, {"connection_id": 8, "bindings": []}),
+        (200, {"connection_id": 7}),
+        (200, {"connection_id": 7, "bindings": [{"entity": "E", "table": "events"}]}),
+        (
+            200,
+            {
+                "connection_id": 7,
+                "bindings": [{"entity": "E", "table": "a.b.c", "new_rule": 1}],
+            },
+        ),
+    ],
+)
+def test_without_usable_bindings_there_is_no_policy(jeen, mirage, status, body):
+    mirage.users["a"] = {"Units": permission()}
+    jeen.status, jeen.body = status, body
+    provider_ = MiragePolicyProvider(
+        MirageSettings(base_url=mirage.url, api_key=KEY),
+        JeenBindings(jeen.url, "k", connection_id=7),
+    )
+    with pytest.raises(AuthorizationUnavailable):
+        provider_.policy_for("a")

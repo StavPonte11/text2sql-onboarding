@@ -59,12 +59,29 @@ Unknown content denies the table. Answers are cached 30 s, so revocation takes u
 cached and stale answers are not reused. When the real documentation arrives, expect to change `_filters()`
 and `_fetch()`; `policy.py` and the rewriter should not need to.
 
-## Jeen Metadata integration (not built)
-`ResourceBinding` (entity -> table, location columns, field columns) is passed in by hand today. Proposal:
-Jeen Metadata owns it, as an explicit, reviewed mapping per table. No inference from column names or types.
-Needed there: a Mirage entity id per table; location columns with coordinate order and reference system.
-Jeen Metadata also has its own governance feature (ADR 0012) with a decide API. **Decision needed:** Mirage
-should be the only source of row rules; either Metadata's rules feed Mirage, or they don't apply to JARVIS.
+## Jeen Metadata integration
+Jeen Metadata holds the mapping: table -> Mirage entity, location columns, filter columns. Administrators
+declare it (`PUT /api/rls/data-bindings`, branch `feat/row-security-bindings` in jeen-metadata; no UI yet) and
+`jeen_bindings.py` reads it (`GET /api/governance/bindings`). A table without a binding can't be queried. The
+two sides are tested against the same JSON shape, not yet run together.
+
+### What else Jeen Metadata has, and whether to use it
+| Feature | What it is | Use here |
+|---|---|---|
+| Security tab + ADR 0012 decide API | Its own row filters, masks, groups; enforced for PostgreSQL only | Not as the source: Mirage decides. No spatial operator; Trino has no verifier. |
+| Catalog tags | Free-form, any editor; governed keys limit values and can require admin to assign | Suggestions only. They are documented as gating nothing. |
+| Profiling (`geo_subtype`, `geo_srids`) | Observed geometry type and reference system | Suggest location columns; warn when the SRID isn't 4326. |
+| Sensitivity classification | Per column | Flag tables that look sensitive and have no binding. |
+| Connection grants (view/edit/edit_data) | Who may edit a connection | There is no per-table owner to authenticate. |
+
+### Proposed next (not built, needs team decisions)
+1. **Suggestions, never automatic.** List unbound tables with candidate columns (geo profile, names, types,
+   tags). A person confirms each. A wrong guess would filter on the wrong column and still look correct.
+2. **Who declares.** Today: administrators. "The table owner declares" needs an owner the system can
+   authenticate; the catalog's `owner` annotation is plain text. Options: admins assign owners, or owners
+   propose and admins approve. Removing or loosening a binding should need approval.
+3. **Coverage report:** bound, unbound and stale (column renamed) tables per connection.
+4. **Generation side:** hide unbound tables and sample values of restricted ones from the model.
 
 ## What is NOT covered yet (do not treat this as secure access control)
 1. **No verified identity.** `acting_as()` must be fed by authentication that does not exist yet on the agent
@@ -96,7 +113,7 @@ The fixed cost is two metadata round trips per query (rewrite itself about 1 ms)
 ## Next steps
 1. Team review of this design and the assumed filter format; get the Mirage API documentation.
 2. Identity propagation to the agent (prerequisite for enabling).
-3. Bindings from Jeen Metadata; withhold samples/profiles for restricted tables; filter the catalog.
+3. Withhold samples/profiles for restricted tables; filter the catalog.
 4. Start-up wiring behind a setting; check the user context survives LangGraph and thread pools (if it is
    lost, queries are refused, not run unfiltered).
 5. Authorization cases in jarvis-evaluation-service: an unauthorized row in any result fails the case.

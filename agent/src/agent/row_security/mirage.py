@@ -10,8 +10,8 @@ Mirage API documentation arrives. It is all in _filters().
 
 Filters in one list are combined with AND. Anything not understood denies the table.
 
-Bindings stand in for Jeen Metadata, which should own "which table and columns does entity X mean". They are
-explicit: nothing is guessed from column names.
+Bindings say which table and columns an entity means. Jeen Metadata owns them (jeen_bindings.py); a fixed
+list also works, for tests. They are explicit: nothing is guessed from column names.
 """
 
 import json
@@ -100,28 +100,30 @@ class MiragePolicyProvider:
     def __init__(
         self,
         settings: MirageSettings,
-        bindings: list[ResourceBinding],
+        bindings: list[ResourceBinding] | Callable[[], list[ResourceBinding]],
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._settings, self._bindings, self._clock = settings, bindings, clock
+        self._settings, self._clock = settings, clock
+        self._bindings = bindings if callable(bindings) else lambda: bindings
         self._cache: dict[str, tuple[float, AccessPolicy]] = {}
 
     def policy_for(self, principal: str) -> AccessPolicy:
         cached = self._cache.get(principal)
         if cached and self._clock() < cached[0]:
             return cached[1]
-        policy = self._translate(
-            principal, self._fetch(principal)
-        )  # failures are never cached
+        bindings = self._bindings()  # failures are never cached
+        policy = self._translate(principal, self._fetch(principal, bindings), bindings)
         self._cache[principal] = (self._clock() + self._settings.cache_ttl_s, policy)
         return policy
 
-    def _fetch(self, principal: str) -> Mapping[str, Any]:
+    def _fetch(
+        self, principal: str, bindings: list[ResourceBinding]
+    ) -> Mapping[str, Any]:
         s = self._settings
         query = urllib.parse.urlencode(
             {
                 "withSystemEntities": "false",
-                "entityIds": ",".join(b.entity for b in self._bindings),
+                "entityIds": ",".join(b.entity for b in bindings),
                 "policyId": s.policy_id,
                 "embed": "groups",
                 "withFiltersNames": "false",
@@ -153,10 +155,13 @@ class MiragePolicyProvider:
         return answer["permissions"]
 
     def _translate(
-        self, principal: str, permissions: Mapping[str, Any]
+        self,
+        principal: str,
+        permissions: Mapping[str, Any],
+        bindings: list[ResourceBinding],
     ) -> AccessPolicy:
         tables: dict[TableName, TableRule] = {}
-        for binding in self._bindings:
+        for binding in bindings:
             try:
                 read = permissions[binding.entity]["READ"]
                 if read["isPermitted"] is not True:
