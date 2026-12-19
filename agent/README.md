@@ -36,6 +36,19 @@ graph TD
 ```
 
 
+## Identifying the agent's queries in Trino
+
+Every query the agent process sends to Trino is recorded with `source = "jarvis"` (both agents, including
+row counts, validation and data exploration). The SQL text is not changed.
+
+```sql
+SELECT query_id, state, created, query FROM system.runtime.queries WHERE source = 'jarvis'
+```
+
+The name is declared in `agent/__init__.py` (`core.query_source`). The backend and the worker don't declare
+one, so their queries keep the Trino client's default. Trino's resource groups and access-control rules can
+match on `source`: check yours if any select the default `trino-python-client`.
+
 ## Running the deep agent locally
 
 Code layout (`src/deep_agent/`):
