@@ -74,14 +74,18 @@ two sides are tested against the same JSON shape, not yet run together.
 | Sensitivity classification | Per column | Flag tables that look sensitive and have no binding. |
 | Connection grants (view/edit/edit_data) | Who may edit a connection | There is no per-table owner to authenticate. |
 
+### Suggestions and coverage
+Built in jeen-metadata (`GET /api/rls/data-bindings/suggestions`, administrators, no UI): tables with no binding,
+likely location and permission columns, sensitive columns, and stale bindings. It saves nothing: a person
+confirms each with `PUT`, because a wrong guess would filter on the wrong column and still look correct.
+Matching is by type, English column names and geometry profiling, so expect misses.
+
 ### Proposed next (not built, needs team decisions)
-1. **Suggestions, never automatic.** List unbound tables with candidate columns (geo profile, names, types,
-   tags). A person confirms each. A wrong guess would filter on the wrong column and still look correct.
+1. **A screen** for reviewing and confirming suggestions.
 2. **Who declares.** Today: administrators. "The table owner declares" needs an owner the system can
    authenticate; the catalog's `owner` annotation is plain text. Options: admins assign owners, or owners
    propose and admins approve. Removing or loosening a binding should need approval.
-3. **Coverage report:** bound, unbound and stale (column renamed) tables per connection.
-4. **Generation side:** hide unbound tables and sample values of restricted ones from the model.
+3. **Generation side:** hide unbound tables and sample values of restricted ones from the model.
 
 ## What is NOT covered yet (do not treat this as secure access control)
 1. **No verified identity.** `acting_as()` must be fed by authentication that does not exist yet on the agent
