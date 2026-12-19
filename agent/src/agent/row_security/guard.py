@@ -1,0 +1,208 @@
+"""
+The enforcement point: a wrapper around every Trino connection core.trino makes.
+
+For each statement: take the acting principal, get their policy, rewrite, ask Trino which tables the result
+reads (an independent check on our parser), and only then run it. Anything missing or failing refuses.
+Refusals are raised as Trino user errors, so callers handle them like any other failed query.
+"""
+
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any
+
+import trino.exceptions
+
+from agent.row_security.policy import (
+    AuthorizationUnavailable,
+    PolicyProvider,
+    TableName,
+)
+from agent.row_security.rewriter import Refused, rewrite
+from core.connection_guard import set_connection_guard
+
+_principal: ContextVar[str | None] = ContextVar("row_security_principal", default=None)
+
+# Errors found while Trino analyses a query: they are about its text, not about the data. Any other error
+# can quote values from rows, so its message is withheld.
+_SAFE_ERRORS = {
+    "SYNTAX_ERROR",
+    "COLUMN_NOT_FOUND",
+    "AMBIGUOUS_NAME",
+    "TYPE_MISMATCH",
+    "TABLE_NOT_FOUND",
+    "SCHEMA_NOT_FOUND",
+    "CATALOG_NOT_FOUND",
+    "FUNCTION_NOT_FOUND",
+    "EXPRESSION_NOT_AGGREGATE",
+    "NESTED_AGGREGATION",
+    "INVALID_COLUMN_REFERENCE",
+    "DUPLICATE_COLUMN_NAME",
+}
+
+
+@contextmanager
+def acting_as(principal: str) -> Iterator[None]:
+    """Run queries for `principal`. Set this ONLY from a verified identity, never from request or model data."""
+    token = _principal.set(principal)
+    try:
+        yield
+    finally:
+        _principal.reset(token)
+
+
+def _refusal(message: str) -> trino.exceptions.TrinoUserError:
+    return trino.exceptions.TrinoUserError(
+        {
+            "errorName": "ROW_SECURITY_REFUSED",
+            "errorType": "USER_ERROR",
+            "message": message,
+        }
+    )
+
+
+def _redacted(
+    error: trino.exceptions.TrinoQueryError,
+) -> trino.exceptions.TrinoQueryError:
+    if error.error_name in _SAFE_ERRORS:
+        return error
+    return type(error)(
+        {
+            "errorName": error.error_name,
+            "errorType": error.error_type,
+            "errorCode": error.error_code,
+            "message": "details withheld by row-level security",
+        },
+        error.query_id,
+    )
+
+
+class GuardedCursor:
+    """Only these members: nothing reaches the real cursor without passing execute()."""
+
+    def __init__(self, connection: Any, provider: PolicyProvider) -> None:
+        self._connection, self._provider = connection, provider
+        self._cursor = connection.cursor()
+
+    def execute(self, sql: str, params: Any = None) -> "GuardedCursor":
+        principal = _principal.get()
+        if not principal:
+            raise _refusal("no verified user for this query")
+        if params is not None:
+            raise _refusal("query parameters are not supported")
+        try:
+            plan = rewrite(sql, self._provider.policy_for(principal))
+        except AuthorizationUnavailable:
+            raise _refusal(
+                "permissions could not be checked; try again later"
+            ) from None
+        except Refused as e:
+            raise _refusal(str(e)) from None
+        except Exception:  # a bug here must not become a way through
+            raise _refusal("the query could not be checked") from None
+        if plan.query is not None:
+            self._check_tables(plan.query, plan.tables)
+        self._check_no_views(plan.tables)
+        self._call(self._cursor.execute, plan.sql)
+        return self
+
+    def _check_tables(self, query: str, expected: frozenset[TableName]) -> None:
+        check = self._connection.cursor()
+        self._call(check.execute, f"EXPLAIN (TYPE IO, FORMAT JSON) {query}")
+        try:
+            report = json.loads(self._call(check.fetchall)[0][0])
+            read = {
+                TableName(
+                    t["table"]["catalog"],
+                    t["table"]["schemaTable"]["schema"],
+                    t["table"]["schemaTable"]["table"],
+                )
+                for t in report["inputTableColumnInfos"]
+            }
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise _refusal(
+                "the tables this query reads could not be verified"
+            ) from None
+        if unexpected := read - expected:
+            raise _refusal(
+                f"the query reads {', '.join(sorted(map(str, unexpected)))}, which was not checked "
+                "(views are not supported)"
+            )
+
+    def _check_no_views(self, tables: frozenset[TableName]) -> None:
+        """A view reads tables of its own, unfiltered, so a rule naming one can't be enforced."""
+
+        def literal(text: str) -> str:
+            return "'" + text.replace("'", "''") + "'"
+
+        check = self._connection.cursor()
+        for name in tables:
+            catalog = '"' + name.catalog.replace('"', '""') + '"'
+            self._call(
+                check.execute,
+                f"SELECT table_type FROM {catalog}.information_schema.tables "
+                f"WHERE table_schema = {literal(name.schema)} AND table_name = {literal(name.table)}",
+            )
+            if [row[0] for row in self._call(check.fetchall)] != ["BASE TABLE"]:
+                raise _refusal(
+                    f"{name} is not a plain table (a view can't be filtered)"
+                )
+
+    @staticmethod
+    def _call(method, *args):
+        try:
+            return method(*args)
+        except trino.exceptions.TrinoQueryError as e:
+            raise _redacted(e) from None
+
+    def fetchall(self):
+        return self._call(self._cursor.fetchall)
+
+    def fetchmany(self, size=None):
+        return self._call(self._cursor.fetchmany, size)
+
+    def fetchone(self):
+        return self._call(self._cursor.fetchone)
+
+    def cancel(self):
+        return self._call(self._cursor.cancel)
+
+    def close(self):
+        return self._cursor.close()
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    @property
+    def query_id(self):
+        return self._cursor.query_id
+
+
+class GuardedConnection:
+    def __init__(self, connection: Any, provider: PolicyProvider) -> None:
+        self._connection, self._provider = connection, provider
+
+    def cursor(self) -> GuardedCursor:
+        return GuardedCursor(self._connection, self._provider)
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+class RowSecurity:
+    def __init__(self, provider: PolicyProvider) -> None:
+        self.provider = provider
+
+    def wrap(self, connection: Any) -> GuardedConnection:
+        return GuardedConnection(connection, self.provider)
+
+
+def enable(row_security: RowSecurity) -> None:
+    """Call at start-up, before the first query. From then on, queries without acting_as() are refused."""
+    set_connection_guard(row_security.wrap)
+
+
+def disable() -> None:
+    set_connection_guard(None)
