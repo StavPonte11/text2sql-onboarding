@@ -12,6 +12,7 @@ import trino.exceptions
 from pydantic import BaseModel
 import urllib3
 from core.config import settings
+from core.query_source import get_query_source
 
 if not settings.TRINO_VERIFY:
     # Suppress unverified HTTPS warnings for dev internal endpoints
@@ -83,6 +84,7 @@ def get_trino_connection(
             settings.TRINO_USER, settings.TRINO_PASSWORD
         )
 
+    source = get_query_source()
     return trino.dbapi.connect(
         host=settings.TRINO_HOST,
         port=settings.TRINO_PORT,
@@ -95,6 +97,7 @@ def get_trino_connection(
         timezone=settings.TRINO_TIMEZONE,
         verify=settings.TRINO_VERIFY,
         **({"session_properties": session_properties} if session_properties else {}),
+        **({"source": source} if source else {}),
     )
 
 
