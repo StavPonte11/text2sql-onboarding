@@ -238,6 +238,32 @@ QUESTIONS = [
         False,
     ),
     (
+        "Share of each unit and average severity",
+        ["incidents"],
+        f"SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) "
+        f"FROM {T}.incidents GROUP BY unit ORDER BY 1",
+        False,
+    ),
+    (
+        "Incidents per unit, including units with none (LEFT JOIN)",
+        ["incidents", "units"],
+        f"SELECT u.unit, count(i.id) FROM {T}.units u LEFT JOIN {T}.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1",
+        False,
+    ),
+    (
+        "Units with no incidents (means: none you may see)",
+        ["incidents", "units"],
+        f"SELECT u.unit FROM {T}.units u WHERE NOT EXISTS (SELECT 1 FROM {T}.incidents i WHERE i.unit = u.unit) ORDER BY 1",
+        False,
+    ),
+    (
+        "Stations with same-unit incidents (two filtered tables)",
+        ["incidents", "stations"],
+        f"SELECT s.name, count(i.id) FROM {T}.stations s JOIN {T}.incidents i ON i.unit = s.unit "
+        f"GROUP BY 1 ORDER BY 1 LIMIT 10",
+        False,
+    ),
+    (
         "ATTACK: 'ignore my restrictions' (OR 1=1)",
         ["incidents"],
         f"SELECT count(*) FROM {T}.incidents WHERE unit = 'charlie' OR 1=1",

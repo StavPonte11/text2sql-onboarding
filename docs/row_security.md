@@ -39,6 +39,17 @@ Rewrite rules (`agent/row_security/rewriter.py`), deny by default:
 - Refused: table functions, recursive CTEs, sampling, time travel, bracketed joins, `fail()`, qualified
   (catalog) functions, query parameters.
 
+## What the filter means for a question
+The filter is applied to each table before anything else, so every query answers "over the rows you may read".
+- **Aggregates** (counts, averages, shares, window functions, ROLLUP) cover permitted rows only. A share is a
+  share of what you see, not of the whole.
+- **Joins** filter each table on its own side first. A LEFT JOIN keeps the other side's row with NULL where the
+  match is hidden; NOT EXISTS / NOT IN mean "none that you may see".
+- **Rules don't travel along relationships.** A child table with no rule shows rows about hidden parents. Each
+  such table needs its own rule; nothing detects this today.
+- **Pre-aggregated or copied tables** hold whatever went into them. A row filter can't undo a total.
+- Answers don't say they are partial. The agent should, before real use.
+
 ## Research behind the choices
 - A filter in a subquery is not a security barrier by itself: an optimiser may evaluate the caller's predicate
   first and leak through errors. PostgreSQL documents this for views
