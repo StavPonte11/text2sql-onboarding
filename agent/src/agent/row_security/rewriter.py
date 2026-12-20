@@ -176,14 +176,18 @@ def _rename_ctes(
 def _unqualify_columns(
     tree: exp.Expression, restricted: list[tuple[exp.Table, TableName]]
 ) -> None:
-    """A fenced table is known by its alias or bare name: catalog.schema.table.column no longer resolves."""
+    """A fenced table is known by its alias or bare name, so schema.table.column (with or without the catalog)
+    no longer resolves: shorten those references."""
     names = {name for node, name in restricted if not node.args.get("alias")}
     for column in tree.find_all(exp.Column):
         catalog, schema = column.args.get("catalog"), column.args.get("db")
-        if (
-            catalog
-            and schema
-            and TableName(catalog.name, schema.name, column.table) in names
+        if not schema:
+            continue
+        written = (schema.name.lower(), column.table.lower())
+        if any(
+            written == (name.schema, name.table)
+            and (not catalog or catalog.name.lower() == name.catalog)
+            for name in names
         ):
             column.set("catalog", None)
             column.set("db", None)
