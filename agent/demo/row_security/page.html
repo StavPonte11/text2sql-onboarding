@@ -1,0 +1,157 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Row-level security: live view</title>
+<style>
+:root{--bg:#fcfcfb;--card:#fff;--ink:#1a1a19;--muted:#6b6a66;--line:#e3e2dd;--see:#2a78d6;--area:#2a78d61f;--hid:#b9b7b0;--bad:#c62828;--add:#fdf0c2}
+@media(prefers-color-scheme:dark){:root{--bg:#1a1a19;--card:#222221;--ink:#f2f1ec;--muted:#a3a19a;--line:#3a3a37;--see:#3987e5;--area:#3987e52e;--hid:#6a6863;--bad:#ff6b6b;--add:#574a12}}
+body{margin:0;padding:20px 24px 60px;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif;max-width:1280px}
+a{color:var(--see)}h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 8px}p{margin:4px 0}.muted{color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px}
+button,select,textarea{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 10px}
+button{cursor:pointer}textarea{width:100%;box-sizing:border-box;height:70px;font:12px ui-monospace,monospace}
+table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;font-variant-numeric:tabular-nums}
+#matrix tr{cursor:pointer}#matrix tr.on{outline:2px solid var(--see);outline-offset:-2px}
+.bar{display:inline-block;height:8px;border-radius:0 4px 4px 0;background:var(--see);margin-right:6px;vertical-align:middle}
+.cols{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}.cols>div{flex:1 1 360px;min-width:0}
+pre{white-space:pre-wrap;word-break:break-word;font:12px/1.6 ui-monospace,monospace;margin:6px 0}
+mark{background:var(--add);color:inherit;border-radius:3px}
+.step{margin-bottom:10px}.step b{display:block;margin-bottom:2px}.bad{color:var(--bad);font-weight:600}
+svg text{fill:var(--muted);font-size:10px}.key{display:inline-block;width:9px;height:9px;border-radius:50%;margin:0 4px 0 12px}
+#tip{position:fixed;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 9px;display:none;font-size:12px;box-shadow:0 4px 14px #0003}
+</style>
+<h1>Row-level security: live view</h1>
+<p class="muted">Real: the enforcement code and Trino. Invented: data, users, permissions; Mirage and Jeen Metadata are local stand-ins.</p>
+
+<h2>Who can read what <span class="muted">(rows each user gets from <code>count(*)</code>; click a user)</span></h2>
+<div class="card"><table id="matrix"></table></div>
+
+<h2>Ask as a user</h2>
+<div class="card">
+  <p>User <select id="user"></select> compare with <select id="other"></select>
+     &nbsp; Question <select id="question"></select></p>
+  <textarea id="sql"></textarea>
+  <p><button id="run">Run</button> <span id="busy" class="muted"></span></p>
+</div>
+
+<h2>What happened to the query</h2>
+<div class="cols">
+  <div class="card">
+    <div class="step"><b>1. Permission Mirage returned</b><div id="grant"></div></div>
+    <div class="step"><b>2. What you wrote</b><pre id="wrote"></pre></div>
+    <div class="step"><b>3. What Trino received <span class="muted">(read back from Trino's query log)</span></b><div id="sent"></div></div>
+  </div>
+  <div class="card"><b>4. Answer</b><div id="answer" style="max-height:520px;overflow:auto"></div></div>
+</div>
+
+<h2>Which incidents came back</h2>
+<p class="muted"><span class="key" style="background:var(--see);margin-left:0"></span>returned
+<span class="key" style="border:1.5px solid var(--hid);width:6px;height:6px"></span>hidden
+<span class="key" style="background:var(--area);border:1px solid var(--see);border-radius:2px"></span>permitted area. Hover a point to see why.
+The map always shows <code>SELECT id FROM incidents</code> for the user, whatever the question.</p>
+<div class="cols" id="maps"></div>
+<div id="tip"></div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const get = async (path, args) => (await fetch(path + "?" + new URLSearchParams(args || {}))).json();
+let state;
+
+// mark the filtered subqueries the guard put where a table name was
+function highlight(sql) {
+  let out = "", i = 0;
+  for (;;) {
+    const start = sql.indexOf("(SELECT * FROM ", i);
+    if (start < 0) return out + esc(sql.slice(i));
+    let depth = 0, end = start;
+    for (; end < sql.length; end++) {
+      if (sql[end] === "(") depth++;
+      if (sql[end] === ")" && --depth === 0) break;
+    }
+    const part = sql.slice(start, end + 1);
+    out += esc(sql.slice(i, start)) + (part.includes("__rls_t") ? "<mark>" + esc(part) + "</mark>" : esc(part));
+    i = end + 1;
+  }
+}
+
+function map(view) {
+  const W = 235, H = 545;
+  const xy = (lon, lat) => [(lon - 34.2) * 115, (33.4 - lat) * 135];
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:360px">`;
+  for (const [w, so, e, n] of view.areas) {
+    const [x, y] = xy(w, n), [x2, y2] = xy(e, so);
+    s += `<rect x="${x}" y="${y}" width="${x2 - x}" height="${y2 - y}" rx="3" fill="var(--area)" stroke="var(--see)"/>`;
+  }
+  for (const [name, lon, lat] of state.places) {
+    const [x, y] = xy(lon, lat);
+    s += `<text x="${x + 5}" y="${y + 3}">${name}</text><path d="M${x - 3} ${y}h6M${x} ${y - 3}v6" stroke="var(--muted)"/>`;
+  }
+  for (const p of [...view.points].sort((a, b) => a.seen - b.seen)) {
+    if (p.lon === null) continue;
+    const [x, y] = xy(p.lon, p.lat);
+    const look = p.wrong ? 'fill="var(--bad)" r="5"' : p.seen ? 'fill="var(--see)" r="3.6"' : 'fill="none" stroke="var(--hid)" r="2.6"';
+    const tip = `#${p.id} · unit ${p.unit} · ${p.kind}<br><b>${p.seen ? "returned" : "hidden"}</b>: ${p.why}`;
+    s += `<circle cx="${x}" cy="${y}" ${look}/><circle cx="${x}" cy="${y}" r="6" fill="transparent" data-tip="${esc(tip)}"/>`;
+  }
+  return s + "</svg>";
+}
+
+function mapCard(user, view) {
+  const wrong = view.points.filter(p => p.wrong).length;
+  const hidden = Object.entries(view.hidden).map(([why, n]) => `${n} ${esc(why)}`).join(" · ");
+  return `<div class="card"><b>${esc(user)}</b> <span class="muted">${esc(state.users[user])}</span>
+    <p><b style="font-size:22px">${view.seen}</b> of ${view.points.length} incidents returned</p>
+    <p class="muted">${hidden ? "Hidden: " + hidden : "Nothing hidden"}</p>
+    ${wrong ? `<p class="bad">⚠ ${wrong} incident(s) differ from what this user should see (red)</p>` : ""}${map(view)}</div>`;
+}
+
+function table(columns, rows) {
+  return "<table><tr>" + columns.map(c => `<th>${esc(c)}</th>`).join("") + "</tr>" +
+    rows.map(r => "<tr>" + r.map(v => `<td>${esc(v)}</td>`).join("") + "</tr>").join("") + "</table>";
+}
+
+async function run() {
+  const user = $("user").value, other = $("other").value, sql = $("sql").value;
+  $("busy").textContent = "running…";
+  document.querySelectorAll("#matrix tr").forEach(r => r.classList.toggle("on", r.dataset.user === user));
+  const [a, view, view2] = await Promise.all([
+    get("/api/ask", {user, sql}), get("/api/view", {user}), other ? get("/api/view", {user: other}) : null]);
+  $("grant").innerHTML = view.grant.length ? "<ul>" + view.grant.map(g => `<li>${esc(g)}</li>`).join("") + "</ul>" : "<p>nothing for this user</p>";
+  $("wrote").textContent = sql;
+  const labels = {query: "Your query, rewritten", count: "Row count for a cut result",
+    tables: "Guard check: which tables would this read?", view: "Guard check: is it a real table, not a view?"};
+  const main = a.statements.filter(s => s.kind === "query" || s.kind === "count");
+  const checks = a.statements.filter(s => s.kind === "tables" || s.kind === "view");
+  const show = s => `<p class="muted">${labels[s.kind]} · ${esc(s.state.toLowerCase())}</p><pre>${highlight(s.sql)}</pre>`;
+  $("sent").innerHTML = (main.length ? main.map(show).join("") : `<p class="bad">Your query never reached Trino.</p>`) +
+    (checks.length ? `<details><summary>${checks.length} guard check(s) also sent</summary>${checks.map(show).join("")}</details>` : "") +
+    (a.statements.length ? `<p class="muted">Verify in Trino's console: <a href="${state.trino_ui}" target="_blank">${state.trino_ui}</a> (user ${esc(a.trino_user)})</p>` : "");
+  $("answer").innerHTML = a.ok ? `<p class="muted">${a.total ?? a.rows.length} row(s)</p>` + table(a.columns, a.rows) : `<p class="bad">Refused: ${esc(a.error)}</p>`;
+  $("maps").innerHTML = mapCard(user, view) + (view2 ? mapCard(other, view2) : "");
+  $("busy").textContent = "";
+}
+
+document.addEventListener("mousemove", e => {
+  const tip = e.target.dataset?.tip, box = $("tip");
+  box.style.display = tip ? "block" : "none";
+  if (tip) { box.innerHTML = tip; box.style.left = e.clientX + 14 + "px"; box.style.top = e.clientY + 14 + "px"; }
+});
+
+(async () => {
+  state = await get("/api/state");
+  const users = Object.entries(state.users).map(([u, r]) => `<option value="${u}">${u} · ${esc(r)}</option>`).join("");
+  $("user").innerHTML = users;
+  $("other").innerHTML = `<option value="">nobody</option>` + users;
+  $("user").value = "maya"; $("other").value = "gil";
+  $("question").innerHTML = state.questions.map((q, i) => `<option value="${i}">${esc(q[0])}</option>`).join("");
+  $("sql").value = state.questions[0][1];
+  $("question").onchange = () => { $("sql").value = state.questions[$("question").value][1]; run(); };
+  $("user").onchange = $("other").onchange = $("run").onclick = run;
+  const names = Object.keys(state.totals);
+  $("matrix").innerHTML = "<tr><th>User</th>" + names.map(t => `<th>${t} <span class="muted">(${state.totals[t]})</span></th>`).join("") + "</tr>" +
+    Object.entries(state.matrix).map(([u, row]) => `<tr data-user="${u}"><td><b>${u}</b> <span class="muted">${esc(state.users[u])}</span></td>` +
+      names.map(t => row[t] === null ? `<td class="muted">✕ no access</td>`
+        : `<td><span class="bar" style="width:${Math.round(70 * row[t] / state.totals[t])}px"></span>${row[t]}</td>`).join("") + "</tr>").join("");
+  document.querySelectorAll("#matrix tr[data-user]").forEach(r => r.onclick = () => { $("user").value = r.dataset.user; run(); });
+  run();
+})();
+</script>

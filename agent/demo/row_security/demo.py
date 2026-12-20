@@ -16,6 +16,7 @@ import os
 import random
 import sys
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -39,8 +40,6 @@ import trino  # noqa: E402
 from agent.row_security import RowSecurity, acting_as, enable  # noqa: E402
 from agent.row_security.jeen_bindings import JeenBindings  # noqa: E402
 from agent.row_security.mirage import MiragePolicyProvider, MirageSettings  # noqa: E402
-from agent.row_security.policy import AuthorizationUnavailable  # noqa: E402
-from agent.row_security.rewriter import Refused, rewrite  # noqa: E402
 from agent.utils.query_result import run_query  # noqa: E402
 from core.config import settings  # noqa: E402
 
@@ -389,19 +388,41 @@ def start():
     return provider
 
 
+_one_at_a_time = threading.Lock()
+
+
+def received(trino_user):
+    """The statements Trino says it got from this user: its own log, not anything our code reports."""
+    log = admin(
+        f"SELECT state, query FROM system.runtime.queries WHERE \"user\" = '{trino_user}' ORDER BY created"
+    )
+    statements = []
+    for state, sql in log:
+        if sql.startswith("EXPLAIN (TYPE IO"):
+            kind = "tables"
+        elif "information_schema.tables" in sql:
+            kind = "view"
+        else:
+            kind = "count" if any(x["kind"] == "query" for x in statements) else "query"
+        statements.append({"kind": kind, "state": state, "sql": sql})
+    return statements
+
+
 def ask(provider, user, sql, keep_rows=None):
-    with acting_as(user):
-        result = run_query(sql, keep_rows=keep_rows)
-    try:
-        sent = rewrite(sql, provider.policy_for(user)).sql
-    except (Refused, AuthorizationUnavailable):
-        sent = None
+    with _one_at_a_time:  # the Trino user is a global setting; a fresh one marks this request's statements
+        settings.TRINO_USER = trino_user = f"demo-{user}-{uuid.uuid4().hex[:8]}"
+        with acting_as(user):
+            result = run_query(sql, keep_rows=keep_rows)
+        statements = received(trino_user)
     return {
         "ok": result.success,
         "rows": result.rows,
         "total": result.total_rows,
         "columns": result.columns,
-        "sent": sent,
+        "statements": statements,
+        "trino_user": trino_user,
+        "sent": "\n\n".join(x["sql"] for x in statements if x["kind"] == "query")
+        or None,
         "error": None
         if result.success
         else f"{result.error_name}: {result.trino_message or result.error_message}",
@@ -511,7 +532,7 @@ def report(provider):
                 else esc(answer["error"])
             )
             detail = (
-                f"<details><summary>SQL sent to Trino</summary><pre>{esc(answer['sent'])}</pre></details>"
+                f"<details><summary>SQL Trino received (from its query log)</summary><pre>{esc(answer['sent'])}</pre></details>"
                 if answer["sent"]
                 else ""
             )
@@ -537,7 +558,105 @@ def report(provider):
     return page, passed, total
 
 
+PLACES = [
+    ("Haifa", 34.99, 32.79),
+    ("Tel Aviv", 34.78, 32.08),
+    ("Jerusalem", 35.21, 31.77),
+    ("Beer Sheva", 34.79, 31.25),
+    ("Eilat", 34.95, 29.56),
+]
+
+
+def why(user, row):
+    """Why a user does or doesn't get an incident, from the permissions alone."""
+    filters = (USERS[user][1] or {}).get("Incidents")
+    if "incidents" not in permitted_rows(user):
+        return "no access to the table"
+    if filters == "all":
+        return "may read every row"
+    for f in filters:
+        if f["type"] == "values" and row[f["field"]] not in f["values"]:
+            return "another unit"
+        if f["type"] == "geo_area":
+            if row["lon"] is None:
+                return "no location"
+            if not any(inside(row, a) for a in AREAS if wkt(a) in f["wkt"]):
+                return "outside the permitted area"
+    return "permitted"
+
+
+def describe(entity, f):
+    if f is None:
+        return f"{entity}: read not permitted"
+    if f == "all" or not f:
+        return f"{entity}: read, no filter"
+    parts = []
+    for x in f:
+        if x["type"] == "geo_area":
+            parts.append(
+                "inside " + " or ".join(a.title() for a in AREAS if wkt(a) in x["wkt"])
+            )
+        elif x["type"] == "values":
+            parts.append(f"{x['field']} is {', '.join(x['values'])}")
+        else:
+            parts.append(f"a filter we don't understand ({x['type']})")
+    return f"{entity}: read, only rows " + " and ".join(parts)
+
+
+def view(provider, user):
+    answer = ask(provider, user, f"SELECT id FROM {T}.incidents", keep_rows=1000)
+    seen = {r[0] for r in answer["rows"]} if answer["ok"] else set()
+    expected = {r["id"] for r in permitted_rows(user).get("incidents", [])}
+    points, hidden = [], {}
+    for row in DATA["incidents"]:
+        reason = why(user, row)
+        points.append(
+            {
+                **{k: row[k] for k in ("id", "lon", "lat", "unit", "kind")},
+                "seen": row["id"] in seen,
+                "why": reason,
+                "wrong": (row["id"] in seen) != (row["id"] in expected),
+            }
+        )
+        if row["id"] not in seen:
+            hidden[reason] = hidden.get(reason, 0) + 1
+    grants = USERS[user][1] or {}
+    areas = [
+        AREAS[a]
+        for f in grants.get("Incidents") or []
+        if isinstance(f, dict) and f["type"] == "geo_area"
+        for a in AREAS
+        if wkt(a) in f["wkt"]
+    ]
+    return {
+        "seen": len(seen),
+        "points": points,
+        "hidden": hidden,
+        "areas": areas,
+        "grant": [describe(e, f) for e, f in grants.items()],
+    }
+
+
+def state(provider):
+    matrix = {}
+    for user in USERS:
+        matrix[user] = {}
+        for table in DATA:
+            answer = ask(provider, user, f"SELECT count(*) FROM {T}.{table}")
+            matrix[user][table] = answer["rows"][0][0] if answer["ok"] else None
+    return {
+        "users": {u: r for u, (r, _) in USERS.items()},
+        "questions": [(q[0], q[2]) for q in QUESTIONS],
+        "totals": {t: len(rows) for t, rows in DATA.items()},
+        "matrix": matrix,
+        "places": PLACES,
+        "trino_ui": f"http://localhost:{TRINO_PORT}/ui/",
+    }
+
+
 def serve(provider, port=8765):
+    page = os.path.join(os.path.dirname(__file__), "page.html")
+
     class Page(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.headers.get("Host") not in (
@@ -545,45 +664,28 @@ def serve(provider, port=8765):
                 f"localhost:{port}",
             ):
                 return self.send_error(403)
-            args = parse_qs(urlparse(self.path).query)
-            user = args.get("user", ["noa"])[0]
+            url = urlparse(self.path)
+            args = {k: v[0] for k, v in parse_qs(url.query).items()}
+            user = args.get("user", "noa")
             user = user if user in USERS else "noa"
-            sql = args.get("sql", [QUESTIONS[0][2]])[0].strip().rstrip(";")
-            answer = ask(provider, user, sql)
-            seen = ask(provider, user, f"SELECT id FROM {T}.incidents", keep_rows=1000)
-            options = "".join(
-                f'<option value="{u}"{" selected" if u == user else ""}>{u} - {esc(r)}</option>'
-                for u, (r, _) in USERS.items()
-            )
-            examples = "".join(
-                f'<option value="{esc(q[2])}">{esc(q[0])}</option>' for q in QUESTIONS
-            )
-            if answer["ok"]:
-                table = (
-                    "<table><tr>"
-                    + "".join(f"<th>{esc(c)}</th>" for c in answer["columns"])
-                    + "</tr>"
-                    + "".join(
-                        "<tr>" + "".join(f"<td>{esc(v)}</td>" for v in row) + "</tr>"
-                        for row in answer["rows"][:200]
-                    )
-                    + "</table>"
-                )
+            if url.path == "/":
+                with open(page, "rb") as f:
+                    return self.reply("text/html", f.read())
+            if url.path == "/api/state":
+                body = state(provider)
+            elif url.path == "/api/view":
+                body = view(provider, user)
+            elif url.path == "/api/ask":
+                body = ask(provider, user, args.get("sql", "").strip().rstrip(";"))
             else:
-                table = f'<p class="fail">{esc(answer["error"])}</p>'
-            body = (
-                f"<!doctype html><meta charset=utf-8><style>{CSS}</style><h1>Row-level security: try it</h1>"
-                f"<form><p>Acting as <select name=user onchange='this.form.submit()'>{options}</select> "
-                f"Example <select onchange='sql.value=this.value;this.form.submit()'><option>choose…</option>{examples}</select></p>"
-                f"<textarea name=sql>{esc(sql)}</textarea><p><button>Run</button></p></form>"
-                f"<div style='display:flex;gap:24px'><div style='flex:1'><h3>Answer</h3>{table}"
-                f"<h3>SQL sent to Trino</h3><pre>{esc(answer['sent'] or 'nothing was sent')}</pre></div>"
-                f"<div><h3>Incidents {user} can see</h3>{svg({r[0] for r in seen['rows']} if seen['ok'] else set(), user)}</div></div>"
-            )
+                return self.send_error(404)
+            self.reply("application/json", json.dumps(body, default=str).encode())
+
+        def reply(self, kind, body):
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", f"{kind}; charset=utf-8")
             self.end_headers()
-            self.wfile.write(body.encode())
+            self.wfile.write(body)
 
         def log_message(self, *args):
             pass
