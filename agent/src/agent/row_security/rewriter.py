@@ -44,6 +44,16 @@ class Refused(Exception):
     """The query was refused. The message is safe to show the caller."""
 
 
+class NoAccess(Refused):
+    """The principal has no rule for a table (it may not exist: the answer is the same)."""
+
+    def __init__(self, table: TableName) -> None:
+        super().__init__(
+            f"no access to {table}. This is a permission, not a query error: rewording the query will not change it"
+        )
+        self.table = table
+
+
 @dataclass(frozen=True)
 class Rewrite:
     sql: str  # what to execute
@@ -52,6 +62,9 @@ class Rewrite:
     )  # the rewritten query inside it, for verification; None for DESCRIBE
     tables: frozenset[TableName]  # every table the query reads
     filtered: bool  # whether any read was restricted
+    restricted: frozenset[TableName] = (
+        frozenset()
+    )  # the tables whose rows were restricted
 
 
 def rewrite(sql: str, policy: AccessPolicy) -> Rewrite:
@@ -62,9 +75,15 @@ def rewrite(sql: str, policy: AccessPolicy) -> Rewrite:
         prefix, sql = "EXPLAIN (TYPE VALIDATE) ", sql[match.end() :]
     tree = _parse(sql)
     _check_shape(tree)
-    tables, filtered = _restrict(tree, policy)
+    tables, restricted = _restrict(tree, policy)
     query = _generate(tree)
-    return Rewrite(prefix + query, query, frozenset(tables), filtered)
+    return Rewrite(
+        prefix + query,
+        query,
+        frozenset(tables),
+        bool(restricted),
+        frozenset(restricted),
+    )
 
 
 def _parse(sql: str) -> exp.Expression:
@@ -125,7 +144,7 @@ def _visible_ctes(node: exp.Expression) -> dict[str, exp.CTE]:
 
 def _restrict(
     tree: exp.Expression, policy: AccessPolicy
-) -> tuple[set[TableName], bool]:
+) -> tuple[set[TableName], set[TableName]]:
     tables: set[TableName] = set()
     restricted: list[tuple[exp.Table, TableName, tuple[RowFilter, ...]]] = []
     references: list[tuple[exp.Table, exp.CTE]] = []
@@ -147,7 +166,7 @@ def _restrict(
         name = TableName(catalog.name, schema.name, node.name)
         rule = policy.tables.get(name)
         if rule is None:  # same answer for "doesn't exist" and "not yours"
-            raise Refused(f"no access to {name}")
+            raise NoAccess(name)
         tables.add(name)
         if rule.filters:
             restricted.append((node, name, rule.filters))
@@ -155,7 +174,7 @@ def _restrict(
     for node, _, filters in restricted:
         _fence(node, filters)
     _rename_ctes(tree, references)
-    return tables, bool(restricted)
+    return tables, {name for _, name, _ in restricted}
 
 
 def _rename_ctes(
@@ -268,7 +287,7 @@ def _describe(table: str, policy: AccessPolicy) -> Rewrite:
     except (SqlglotError, KeyError, AttributeError):
         raise Refused("write tables as catalog.schema.table") from None
     if name not in policy.tables:
-        raise Refused(f"no access to {name}")
+        raise NoAccess(name)
     quoted = ".".join(
         '"' + part.replace('"', '""') + '"'
         for part in (name.catalog, name.schema, name.table)

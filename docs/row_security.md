@@ -48,7 +48,17 @@ The filter is applied to each table before anything else, so every query answers
 - **Rules don't travel along relationships.** A child table with no rule shows rows about hidden parents. Each
   such table needs its own rule; nothing detects this today.
 - **Pre-aggregated or copied tables** hold whatever went into them. A row filter can't undo a total.
-- Answers don't say they are partial. The agent should, before real use.
+- **Answers say they are partial, by code.** `row_security.notice()` (Hebrew, then English) is appended to the
+  answer of both agents (structured `finalizer_node`, deep `run_deep_chat`) whenever a filter was applied or a
+  table was refused during the request. It names the tables, gives no row counts, and does not depend on what the
+  model wrote. Reason: in end-to-end runs the model wrote things like "this is the total number of incidents in the
+  country" for a user who sees a quarter of them. Known noise: a table the model tried and abandoned (a view it
+  guessed) is listed as "no access" too. Removing views and ungranted tables from a restricted user's catalog
+  would fix that and is the better answer.
+- **A refusal for good stops the structured agent.** The same table refused twice (or "permissions could not be
+  checked" twice) ends the run with a plain message instead of retrying (`access_denied` in the graph). A different
+  table refused is still recoverable (view, then base table). The deep agent is not stopped by code yet: it
+  usually gives up on its own, but runs of up to 300 s were seen.
 
 ## Research behind the choices
 - A filter in a subquery is not a security barrier by itself: an optimiser may evaluate the caller's predicate
@@ -132,8 +142,17 @@ The fixed cost is two metadata round trips per query (rewrite itself about 1 ms)
 4. Start-up wiring behind a setting; check the user context survives LangGraph and thread pools (if it is
    lost, queries are refused, not run unfiltered).
 5. Authorization cases in jarvis-evaluation-service: an unauthorized row in any result fails the case.
+6. A code stop for the deep agent on repeated refusals (a middleware), and views/ungranted tables out of the catalog.
 
 ## Tests
     docker run --rm -p 58080:8080 trinodb/trino:443
     cd agent && RLS_TRINO_PORT=58080 uv run pytest tests/row_security
 Set `MIRAGE_MOCK_URL` to run the adapter against the team's WireMock.
+
+## End-to-end with a real model (`agent/demo/row_security/e2e_llm.py`)
+Runs the real structured or deep agent (`E2E_AGENT=deep`), the team's Langfuse prompts (read only, tracing off),
+a real model and Trino with enforcement on, as each demo user, over the invented data. Needs `LLM_API_KEY`,
+`LLM_BASE_URL`, `LLM_MODEL`, `LANGFUSE_*` in the environment (never in the repo). Jeen Metadata's catalog and
+value search are replaced by the demo tables, Mirage by the demo stub, and every other host is blocked.
+Each answered run is checked by running the model's own SQL over a schema that holds only the user's permitted
+rows. Not the evaluation service; that part is still to do.

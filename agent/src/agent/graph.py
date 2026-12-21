@@ -40,6 +40,7 @@ from agent.nodes.query_builder import query_builder_node, hitl_query_approval_no
 from agent.nodes.detect_ambiguity import detect_ambiguity_node, ambiguity_resolution_node
 from agent.nodes.refiner_graph import refiner_subgraph
 from agent.nodes.finalizer import finalizer_node
+from agent.row_security import denied_message
 from agent.config import settings
 from agent.langfuse_client import langfuse_client
 from pydantic import BaseModel, Field
@@ -189,8 +190,15 @@ def rejection_router_node(state: AgentState, config: RunnableConfig | None = Non
 
 
 
+def access_denied_node(state: AgentState, config: RunnableConfig | None = None) -> dict:
+    """The user has no access to a table the question needs (row security): tell them, instead of retrying."""
+    return {"summary": denied_message(state["access_denied"]), "execution_path": ["access_denied"]}
+
+
 def route_refiner_subagent(state: AgentState) -> str:
     """G2-02, G2-04: Route out of refiner subagent based on escalated state or failures."""
+    if state.get("access_denied"):
+        return "access_denied"
     if state.get("escalation_reason"):
         return "hitl_escalation"
     if state.get("satisfaction_failures"):
@@ -261,6 +269,7 @@ workflow.add_node("rejection_router", rejection_router_node)
 workflow.add_node("refiner_subagent", refiner_subgraph)
 workflow.add_node("hitl_escalation", hitl_escalation_node)
 workflow.add_node("finalizer", finalizer_node)
+workflow.add_node("access_denied", access_denied_node)
 
 # Entry: resolve flags → validate config → load skills → start reasoning
 workflow.add_edge(START, "init_flags")
@@ -315,12 +324,14 @@ workflow.add_conditional_edges(
     {
         "finalizer": "finalizer",
         "hitl_escalation": "hitl_escalation",
+        "access_denied": "access_denied",
     },
 )
 
 # G2-02: HITL resume path → restart from extractor (full state reset by human)
 workflow.add_edge("hitl_escalation", "extractor")
 workflow.add_edge("finalizer", END)
+workflow.add_edge("access_denied", END)
 
 memory = MemorySaver()
 agent_graph = workflow.compile(

@@ -12,6 +12,7 @@ from agent.llm import get_llm
 from agent.utils.esca import get_esca_client
 from agent.utils.query_result import context_rows, count_note, count_text, drop_markdown_tables, result_table_markdown
 from agent.utils.serialization import json_serial
+from agent.row_security import notice
 
 async def get_esca_preview(esca_id: str, limit: int | None = None) -> str:
     """Load data from Esca and return a preview of the columns and the rows."""
@@ -92,6 +93,9 @@ async def finalizer_node(state: AgentState, config: RunnableConfig | None = None
     if final_result is not None and final_result["columns"]:
         # The user's table is Trino's rows; a table the LLM typed anyway (its prompt says not to) is dropped
         summary = f"{drop_markdown_tables(summary)}\n\n{result_table_markdown(final_result)}"
+
+    if permissions_note := notice():  # added by code, whatever the model wrote about completeness
+        summary = f"{summary}\n\n{permissions_note}"
 
     return {
         "summary": summary,

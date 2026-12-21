@@ -19,7 +19,7 @@ def route(state: AgentState) -> str:
     """
     Routes from agent node based on state and execution history.
     """
-    if state.get("escalation_reason") or state.get("rejection_category"):
+    if state.get("escalation_reason") or state.get("rejection_category") or state.get("access_denied"):
         return "fail"
 
     if state.get("is_satisfied"):

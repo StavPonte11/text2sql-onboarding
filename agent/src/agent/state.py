@@ -41,6 +41,7 @@ class AgentState(TypedDict):
     # G2-02: HITL escalation
     escalated: bool | None
     escalation_reason: str | None
+    access_denied: str | None  # the table the user has no access to, once refused twice: the run stops (row_security)
     # G2-04: satisfaction check
     satisfaction_failures: list[str] | None
     satisfaction_fail_count: int | None

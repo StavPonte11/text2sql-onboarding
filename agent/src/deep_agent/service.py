@@ -39,6 +39,7 @@ from agent.utils.redis_publisher import publish_node_event
 from deep_agent import observability
 from deep_agent.agent import create_deep_agent
 from agent.utils.failures import run_failure
+from agent.row_security import notice
 from deep_agent.answer.render import render_markdown
 from deep_agent.context import DeepAgentContext, current_turn
 from deep_agent.prompts.registry import PROMPT_KEYS, load_prompt
@@ -267,4 +268,7 @@ async def run_deep_chat(
     observability.score_run(trace_id, observability.run_metrics(current_turn(state.get("messages") or []),
                                                                time.perf_counter() - start, final_result))
     observability.flush()
-    return to_response(thread_id, final_result, trace_id, execution_path)
+    response = to_response(thread_id, final_result, trace_id, execution_path)
+    if (permissions_note := notice()) and response.get("summary"):  # added by code, whatever the model wrote
+        response["summary"] = f"{response['summary']}\n\n{permissions_note}"
+    return response

@@ -7,9 +7,11 @@ Refusals are raised as Trino user errors, so callers handle them like any other 
 """
 
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 import trino.exceptions
@@ -19,10 +21,21 @@ from agent.row_security.policy import (
     PolicyProvider,
     TableName,
 )
-from agent.row_security.rewriter import Refused, rewrite
+from agent.row_security.rewriter import NoAccess, Refused, rewrite
 from core.connection_guard import set_connection_guard
 
 _principal: ContextVar[str | None] = ContextVar("row_security_principal", default=None)
+
+
+@dataclass
+class Notes:
+    """What permissions did during one request. Shared (not copied) by the threads and tasks the request starts."""
+
+    restricted: set[str] = field(default_factory=set)  # tables whose rows were limited
+    refused: set[str] = field(default_factory=set)  # tables the user has no access to
+
+
+_notes: ContextVar[Notes | None] = ContextVar("row_security_notes", default=None)
 
 # Errors found while Trino analyses a query: they are about its text, not about the data. Any other error
 # can quote values from rows, so its message is withheld.
@@ -45,11 +58,81 @@ _SAFE_ERRORS = {
 @contextmanager
 def acting_as(principal: str) -> Iterator[None]:
     """Run queries for `principal`. Set this ONLY from a verified identity, never from request or model data."""
-    token = _principal.set(principal)
+    token, notes = _principal.set(principal), _notes.set(Notes())
     try:
         yield
     finally:
+        _notes.reset(notes)
         _principal.reset(token)
+
+
+def _listed(tables: set[str]) -> str:
+    return ", ".join(sorted(tables))
+
+
+def notice() -> str | None:
+    """A sentence (Hebrew, then English) for the user when permissions shaped this request's answer, else None.
+
+    Added to the answer by code, so it does not depend on what the model writes. It names tables the user already
+    named in their own query; it says nothing about how many rows were left out.
+    """
+    notes = _notes.get()
+    if notes is None or not (notes.restricted or notes.refused):
+        return None
+    lines = []
+    if notes.restricted:
+        lines.append(
+            f"⚠️ הרשאות: התשובה מתייחסת רק לנתונים שמותר לך לראות ({_listed(notes.restricted)}). "
+            'הסכומים עשויים להיות נמוכים מהסך הכולל, ו"אין" פירושו "אין נתונים שמותר לך לראות".\n'
+            f"⚠️ Permissions: this answer covers only the data you are allowed to see ({_listed(notes.restricted)}). "
+            'Totals can be lower than the real totals, and "none" means "none you may see".'
+        )
+    if notes.refused:
+        lines.append(
+            f"⚠️ אין לך גישה אל: {_listed(notes.refused)}. התשובה אינה כוללת אותם.\n"
+            f"⚠️ You have no access to: {_listed(notes.refused)}. The answer does not include them."
+        )
+    return "\n\n".join(lines)
+
+
+UNAVAILABLE = (
+    "permissions-unavailable"  # refusal_key() when there is no policy to check against
+)
+_UNAVAILABLE_TEXT = "permissions could not be checked"
+
+
+def denied_message(key: str) -> str:
+    """What to tell a user whose request was refused for good (refusal_key): nothing was run for them."""
+    if key == UNAVAILABLE:
+        return (
+            "לא ניתן לבדוק כרגע את ההרשאות שלך, ולכן השאלה לא הורצה. נסה שוב מאוחר יותר.\n"
+            "Your permissions could not be checked right now, so the question was not run. Please try again later."
+        )
+    names = {key}
+    return (
+        f"אין לך גישה לנתונים הדרושים כדי לענות על השאלה ({_listed(names)}).\n"
+        f"You have no access to the data needed to answer this question ({_listed(names)})."
+    )
+
+
+_DENIED = re.compile(r"no access to ([^\s.,\"']+\.[^\s.,\"']+\.[^\s.,\"']+)")
+
+
+def denied_table(error: str | None) -> str | None:
+    """The table a row-security refusal says the user has no access to, from an error message; else None."""
+    match = (
+        _DENIED.search(error or "") if "ROW_SECURITY_REFUSED" in (error or "") else None
+    )
+    return match.group(1).lower() if match else None
+
+
+def refusal_key(error: str | None) -> str | None:
+    """What a row-security refusal is about: the table with no access, UNAVAILABLE, or None (not such a refusal)."""
+    if table := denied_table(error):
+        return table
+    if "ROW_SECURITY_REFUSED" in (error or "") and _UNAVAILABLE_TEXT in (error or ""):
+        return UNAVAILABLE
+    return None
 
 
 def _refusal(message: str) -> trino.exceptions.TrinoUserError:
@@ -94,16 +177,18 @@ class GuardedCursor:
         try:
             plan = rewrite(sql, self._provider.policy_for(principal))
         except AuthorizationUnavailable:
-            raise _refusal(
-                "permissions could not be checked; try again later"
-            ) from None
+            raise _refusal(f"{_UNAVAILABLE_TEXT}; try again later") from None
         except Refused as e:
+            if isinstance(e, NoAccess) and (notes := _notes.get()):
+                notes.refused.add(str(e.table))
             raise _refusal(str(e)) from None
         except Exception:  # a bug here must not become a way through
             raise _refusal("the query could not be checked") from None
         if plan.query is not None:
             self._check_tables(plan.query, plan.tables)
         self._check_no_views(plan.tables)
+        if plan.restricted and (notes := _notes.get()):
+            notes.restricted.update(map(str, plan.restricted))
         self._call(self._cursor.execute, plan.sql)
         return self
 
