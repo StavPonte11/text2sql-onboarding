@@ -21,6 +21,7 @@ from agent.row_security.policy import (
     PolicyProvider,
     TableName,
 )
+from agent.row_security.catalog import restrict_catalog
 from agent.row_security.rewriter import NoAccess, Refused, rewrite
 from core.connection_guard import set_connection_guard
 
@@ -284,10 +285,40 @@ class RowSecurity:
         return GuardedConnection(connection, self.provider)
 
 
+_active: RowSecurity | None = None
+
+
 def enable(row_security: RowSecurity) -> None:
     """Call at start-up, before the first query. From then on, queries without acting_as() are refused."""
+    global _active
+    _active = row_security
     set_connection_guard(row_security.wrap)
 
 
 def disable() -> None:
+    global _active
+    _active = None
     set_connection_guard(None)
+
+
+def visible_catalog(catalog: str) -> str:
+    """The catalog text as the acting user may see it (agent.row_security.catalog); unchanged while row security is off.
+
+    Fails closed like the guard: no verified user, no policy, or a catalog it cannot read raise `Refused`-style
+    errors instead of returning the whole catalog. The model never sees what the user may not.
+    """
+    if _active is None:
+        return catalog
+    principal = _principal.get()
+    if not principal:
+        raise CatalogRefused("no verified user for this catalog")
+    try:
+        return restrict_catalog(catalog, _active.provider.policy_for(principal))
+    except AuthorizationUnavailable:
+        raise CatalogRefused(f"{_UNAVAILABLE_TEXT}; try again later") from None
+    except Exception:
+        raise CatalogRefused("the catalog could not be checked") from None
+
+
+class CatalogRefused(RuntimeError):
+    """The catalog can't be shown to this user; the question can't be answered without it."""

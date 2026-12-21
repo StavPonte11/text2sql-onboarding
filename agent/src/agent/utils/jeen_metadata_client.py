@@ -54,6 +54,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
 from agent.config import settings
+from agent.row_security import visible_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -402,13 +403,13 @@ class JeenMetadataClient:
             
             if isinstance(payload, str):
                 logger.info("JeenMetadataClient.get_catalog_prompt → fetched successfully.")
-                return payload
+                catalog = payload
             elif isinstance(payload, dict) and "prompt" in payload:
                 # Just in case the MCP returned a JSON string that we parsed
-                return payload.get("prompt", "")
+                catalog = payload.get("prompt", "")
             else:
                 logger.warning("JeenMetadataClient.get_catalog_prompt → unexpected payload type %s", type(payload))
-                return str(payload)
+                catalog = str(payload)
 
         except Exception as exc:
             logger.error(
@@ -417,6 +418,7 @@ class JeenMetadataClient:
             raise RuntimeError(
                 f"Failed to connect to Jeen MCP at {self._mcp_url} (Connection ID: {self._connection_id}): {exc}"
             ) from exc
+        return visible_catalog(catalog)  # row security: only what the acting user may see (a no-op while it is off)
 
     # ------------------------------------------------------------------
     # Table profile (columns + stats)

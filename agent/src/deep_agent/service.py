@@ -269,6 +269,7 @@ async def run_deep_chat(
                                                                time.perf_counter() - start, final_result))
     observability.flush()
     response = to_response(thread_id, final_result, trace_id, execution_path)
-    if (permissions_note := notice()) and response.get("summary"):  # added by code, whatever the model wrote
+    refused_for_good = bool(state.get("access_denied"))  # the run's message already says it: no second notice
+    if (permissions_note := notice()) and response.get("summary") and not refused_for_good:  # added by code, whatever the model wrote
         response["summary"] = f"{response['summary']}\n\n{permissions_note}"
     return response

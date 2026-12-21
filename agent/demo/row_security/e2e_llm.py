@@ -111,8 +111,16 @@ def use_local_catalog():
     client = get_jeen_metadata_client()
     text = catalog()
 
-    async def get_catalog_prompt(connection_id=None):
-        return text
+    real_call = client._call
+
+    async def call(
+        tool_name, arguments
+    ):  # the real get_catalog_prompt runs on top, with its row-security filter
+        return (
+            text
+            if tool_name == "get_catalog_prompt"
+            else await real_call(tool_name, arguments)
+        )
 
     async def search_column_values(
         search_term, table=None, column=None, limit=None, raw=False, connection_id=None
@@ -122,7 +130,7 @@ def use_local_catalog():
         return {"values": values} if raw else values
 
     client.is_configured = True
-    client.get_catalog_prompt = get_catalog_prompt
+    client._call = call
     client.search_column_values = search_column_values
 
 

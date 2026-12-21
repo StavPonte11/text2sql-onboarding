@@ -6,6 +6,7 @@ PROTOTYPE, off by default: nothing changes until a service calls enable().
 
 from agent.row_security.guard import (
     UNAVAILABLE,
+    CatalogRefused,
     RowSecurity,
     acting_as,
     denied_message,
@@ -14,10 +15,12 @@ from agent.row_security.guard import (
     enable,
     notice,
     refusal_key,
+    visible_catalog,
 )
 
 __all__ = [
     "UNAVAILABLE",
+    "CatalogRefused",
     "RowSecurity",
     "acting_as",
     "denied_message",
@@ -26,4 +29,5 @@ __all__ = [
     "enable",
     "notice",
     "refusal_key",
+    "visible_catalog",
 ]

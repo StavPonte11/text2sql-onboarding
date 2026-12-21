@@ -83,6 +83,7 @@ class DeepAgentRuntimeState(AgentState):
     # The user's messages in this thread, oldest first, copied at the start of each turn. Subagents don't receive the
     # conversation (deepagents leaves `messages` out of their state), so the reviewer reads the real request from here.
     user_messages: NotRequired[Annotated[list[str], latest]]
+    access_denied: NotRequired[Annotated[str | None, latest]]  # why the run ended on a permission refusal (deep_agent.middleware.refusal_stop)
 
 
 # Name of the one-time "submit now" message (deep_agent.answer.middleware.SubmitReminderMiddleware): not the user's words.

@@ -19,6 +19,7 @@ from deep_agent.answer.middleware import AnswerVerificationMiddleware, SubmitApp
 from deep_agent.answer.schema import TOOL_NAME, answer_schema, submission_strategy
 from deep_agent.context import DeepAgentContext, DeepAgentContextMiddleware
 from deep_agent.middleware.catalog import CatalogMiddleware
+from deep_agent.middleware.refusal_stop import RefusalStopMiddleware
 from deep_agent.middleware.repeat_guard import RepeatedCallGuardMiddleware
 from deep_agent.middleware.tool_filter import BuiltinToolFilterMiddleware
 from deep_agent.prompts.registry import PromptLinkMiddleware, load_prompt, local_prompt
@@ -44,7 +45,7 @@ def _general_purpose_subagent(extra_middleware: list | None = None) -> dict:
         "description": DEFAULT_GENERAL_PURPOSE_DESCRIPTION,
         "system_prompt": DEFAULT_SUBAGENT_PROMPT,
         "middleware": [DeepAgentContextMiddleware(), CatalogMiddleware(), BuiltinToolFilterMiddleware(),
-                       *(extra_middleware or [])],
+                       RefusalStopMiddleware(), *(extra_middleware or [])],
     }
 
 
@@ -118,6 +119,7 @@ def create_deep_agent(
             SubmitApprovalMiddleware(review_required, settings.DEEP_AGENT_VALIDATOR_MAX_ROUNDS, reviewer),
             BuiltinToolFilterMiddleware(),
             RepeatedCallGuardMiddleware(),
+            RefusalStopMiddleware(),
         ],
         response_format=submission_strategy(answer_schema(clarifications_enabled, has_reviewer)),
         context_schema=DeepAgentContext,
