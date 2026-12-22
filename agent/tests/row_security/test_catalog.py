@@ -173,3 +173,24 @@ async def test_the_client_refuses_when_permissions_cannot_be_checked(client):
     enable(RowSecurity(_Provider({})))
     with acting_as("ron"), pytest.raises(CatalogRefused, match="try again later"):
         await client.get_catalog_prompt(1)
+
+
+# ── a table that is not listed must not read as a table that does not exist ──
+
+
+def test_when_tables_are_left_out_the_catalog_says_the_user_may_not_have_all_of_them():
+    shown = restrict_catalog(CATALOG, policy(mem__demo__incidents=OPEN))
+    assert "no access" in shown.lower() and "do not answer 0" in shown.lower()
+    assert (
+        "salaries" not in shown and "stations" not in shown
+    )  # the note names no table
+
+
+def test_a_catalog_with_nothing_left_out_has_no_such_note():
+    everything = policy(
+        mem__demo__incidents=OPEN,
+        mem__demo__stations=OPEN,
+        mem__demo__salaries=OPEN,
+        mem__demo__all_incidents=OPEN,
+    )
+    assert "do not answer 0" not in restrict_catalog(CATALOG, everything).lower()

@@ -21,7 +21,7 @@ from agent.row_security.policy import (
     PolicyProvider,
     TableName,
 )
-from agent.row_security.catalog import restrict_catalog
+from agent.row_security.catalog import LEFT_OUT, restrict_catalog
 from agent.row_security.rewriter import NoAccess, Refused, rewrite
 from core.connection_guard import set_connection_guard
 
@@ -34,6 +34,8 @@ class Notes:
 
     restricted: set[str] = field(default_factory=set)  # tables whose rows were limited
     refused: set[str] = field(default_factory=set)  # tables the user has no access to
+    limited: bool = False  # the catalog the model saw left tables out
+    read_no_table: bool = False  # a query ran that reads no table (limited catalog only): an answer from nothing
 
 
 _notes: ContextVar[Notes | None] = ContextVar("row_security_notes", default=None)
@@ -78,7 +80,7 @@ def notice() -> str | None:
     named in their own query; it says nothing about how many rows were left out.
     """
     notes = _notes.get()
-    if notes is None or not (notes.restricted or notes.refused):
+    if notes is None or not (notes.restricted or notes.refused or notes.read_no_table):
         return None
     lines = []
     if notes.restricted:
@@ -92,6 +94,13 @@ def notice() -> str | None:
         lines.append(
             f"⚠️ אין לך גישה אל: {_listed(notes.refused)}. התשובה אינה כוללת אותם.\n"
             f"⚠️ You have no access to: {_listed(notes.refused)}. The answer does not include them."
+        )
+    if notes.read_no_table:
+        lines.append(
+            "⚠️ הרשאות: השאילתה שמאחורי התשובה אינה קוראת אף טבלה, ולכן זו אינה תשובה מנתונים. "
+            "ייתכן שאין לך גישה לנתונים שהשאלה דורשת.\n"
+            "⚠️ Permissions: the query behind this answer reads no table, so it is not an answer from data. "
+            "You may have no access to the data this question needs."
         )
     return "\n\n".join(lines)
 
@@ -190,6 +199,8 @@ class GuardedCursor:
         self._check_no_views(plan.tables)
         if plan.restricted and (notes := _notes.get()):
             notes.restricted.update(map(str, plan.restricted))
+        if not plan.tables and (notes := _notes.get()) and notes.limited:
+            notes.read_no_table = True
         self._call(self._cursor.execute, plan.sql)
         return self
 
@@ -313,7 +324,10 @@ def visible_catalog(catalog: str) -> str:
     if not principal:
         raise CatalogRefused("no verified user for this catalog")
     try:
-        return restrict_catalog(catalog, _active.provider.policy_for(principal))
+        shown = restrict_catalog(catalog, _active.provider.policy_for(principal))
+        if notes := _notes.get():
+            notes.limited = LEFT_OUT in shown
+        return shown
     except AuthorizationUnavailable:
         raise CatalogRefused(f"{_UNAVAILABLE_TEXT}; try again later") from None
     except Exception:

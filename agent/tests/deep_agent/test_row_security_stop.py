@@ -103,3 +103,23 @@ async def test_different_tables_refused_once_each_do_not_end_the_run(scripted_mo
     )
     await run_with(run, main, scripted_model())
     assert len(seen) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_withheld_by_row_security_is_a_plain_message_not_a_crash(
+    scripted_model, fake_catalog
+):
+    from agent.row_security import CatalogRefused
+    from deep_agent.agent import create_deep_agent
+    from deep_agent.service import run_deep_chat
+
+    fake_catalog.get_catalog_prompt.side_effect = CatalogRefused(
+        "permissions could not be checked; try again later"
+    )
+    model = scripted_model(AIMessage("never reached"))
+    agent = create_deep_agent(model=model)
+    response = await run_deep_chat(
+        connection_id=1, query="q", thread_id="ron-1", agent=agent
+    )
+    assert model.seen == []  # the model is never called without a catalog
+    assert "try again later" in response["summary"] and not response.get("error")

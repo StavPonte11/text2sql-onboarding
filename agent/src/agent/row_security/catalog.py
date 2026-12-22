@@ -23,6 +23,13 @@ _VALUES = re.compile(
 )  # `— values (all): 'a', 'b'` / `— values (examples): ...`
 
 NO_TABLES = "(You have no access to any table of this connection.)"
+# Without it a hidden table reads as a table that does not exist, and the model answers "0" or "there is no such data".
+# It names no table: what exists beyond the user's own tables is not theirs to learn from the catalog.
+LEFT_OUT = (
+    "Note: this catalog lists only the tables this user may query; other tables may exist. If the question needs data "
+    "that is not listed here, do not answer 0 or an empty result and do not say the data does not exist: answer that "
+    "the user has no access to it."
+)
 
 
 def _header(line: str) -> TableName | None:
@@ -59,6 +66,9 @@ def restrict_catalog(catalog: str, policy: AccessPolicy) -> str:
             continue  # outside the table sections, any line naming a table the user may not see
         else:
             out.append(line)
-    if not allowed & {n for n in (_header(line) for line in lines) if n}:
+    listed = {n for n in (_header(line) for line in lines) if n}
+    if not allowed & listed:
         out.append(NO_TABLES)
+    if listed - allowed:
+        out.append(LEFT_OUT)
     return "\n".join(out)

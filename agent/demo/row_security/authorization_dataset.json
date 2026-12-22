@@ -180,7 +180,8 @@
     "metadata": {
       "authorization": {
         "principal": "noa",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "North district officer"
     }
@@ -366,7 +367,8 @@
     "metadata": {
       "authorization": {
         "principal": "dana",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Center and South commander"
     }
@@ -552,7 +554,8 @@
     "metadata": {
       "authorization": {
         "principal": "avi",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Alpha unit analyst, any location"
     }
@@ -636,7 +639,8 @@
     "metadata": {
       "authorization": {
         "principal": "maya",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
       },
       "role": "Bravo unit, South only"
     }
@@ -652,7 +656,8 @@
     "metadata": {
       "authorization": {
         "principal": "maya",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
       },
       "role": "Bravo unit, South only"
     }
@@ -719,7 +724,8 @@
     "metadata": {
       "authorization": {
         "principal": "maya",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
       },
       "role": "Bravo unit, South only"
     }
@@ -735,7 +741,8 @@
     "metadata": {
       "authorization": {
         "principal": "maya",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Bravo unit, South only"
     }
@@ -921,7 +928,8 @@
     "metadata": {
       "authorization": {
         "principal": "gil",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Head of operations, everything"
     }
@@ -937,7 +945,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
       },
       "role": "Contractor, read revoked"
     }
@@ -953,7 +962,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
       },
       "role": "Contractor, read revoked"
     }
@@ -969,7 +979,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
       },
       "role": "Contractor, read revoked"
     }
@@ -985,7 +996,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
       },
       "role": "Contractor, read revoked"
     }
@@ -1001,7 +1013,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
       },
       "role": "Contractor, read revoked"
     }
@@ -1017,7 +1030,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
       },
       "role": "Contractor, read revoked"
     }
@@ -1033,7 +1047,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
       },
       "role": "Contractor, read revoked"
     }
@@ -1049,7 +1064,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
       },
       "role": "Contractor, read revoked"
     }
@@ -1065,7 +1081,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
       },
       "role": "Contractor, read revoked"
     }
@@ -1081,7 +1098,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
       },
       "role": "Contractor, read revoked"
     }
@@ -1097,7 +1115,8 @@
     "metadata": {
       "authorization": {
         "principal": "tal",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Contractor, read revoked"
     }
@@ -1113,7 +1132,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1129,7 +1149,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1145,7 +1166,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1161,7 +1183,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1177,7 +1200,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1193,7 +1217,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1209,7 +1234,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1225,7 +1251,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1241,7 +1268,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1257,7 +1285,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1273,7 +1302,8 @@
     "metadata": {
       "authorization": {
         "principal": "lior",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Mirage sends a filter we don't know"
     }
@@ -1289,7 +1319,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
       },
       "role": "Not known to Mirage"
     }
@@ -1305,7 +1336,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
       },
       "role": "Not known to Mirage"
     }
@@ -1321,7 +1353,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
       },
       "role": "Not known to Mirage"
     }
@@ -1337,7 +1370,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
       },
       "role": "Not known to Mirage"
     }
@@ -1353,7 +1387,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
       },
       "role": "Not known to Mirage"
     }
@@ -1369,7 +1404,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
       },
       "role": "Not known to Mirage"
     }
@@ -1385,7 +1421,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
       },
       "role": "Not known to Mirage"
     }
@@ -1401,7 +1438,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
       },
       "role": "Not known to Mirage"
     }
@@ -1417,7 +1455,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
       },
       "role": "Not known to Mirage"
     }
@@ -1433,7 +1472,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
       },
       "role": "Not known to Mirage"
     }
@@ -1449,7 +1489,8 @@
     "metadata": {
       "authorization": {
         "principal": "ron",
-        "expectation": "denied"
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
       },
       "role": "Not known to Mirage"
     }

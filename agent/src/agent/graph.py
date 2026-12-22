@@ -195,6 +195,11 @@ def access_denied_node(state: AgentState, config: RunnableConfig | None = None) 
     return {"summary": denied_message(state["access_denied"]), "execution_path": ["access_denied"]}
 
 
+def route_after_schema_explorer(state: AgentState) -> str:
+    """The catalog may be withheld (row security): then there is no query to build, only a message to give."""
+    return "access_denied" if state.get("access_denied") else "query_builder"
+
+
 def route_refiner_subagent(state: AgentState) -> str:
     """G2-02, G2-04: Route out of refiner subagent based on escalated state or failures."""
     if state.get("access_denied"):
@@ -277,7 +282,11 @@ workflow.add_edge("init_flags", "validate_config")
 workflow.add_edge("init_flags", "init_skills")
 workflow.add_edge("init_skills", "extractor")
 workflow.add_edge("extractor", "schema_explorer")
-workflow.add_edge("schema_explorer", "query_builder")
+workflow.add_conditional_edges(
+    "schema_explorer",
+    route_after_schema_explorer,
+    {"query_builder": "query_builder", "access_denied": "access_denied"},
+)
 
 workflow.add_conditional_edges(
     "query_builder",

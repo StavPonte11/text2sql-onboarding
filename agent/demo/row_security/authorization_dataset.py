@@ -35,13 +35,24 @@ def items() -> list[dict]:
     out = []
     for user, (role, grants) in demo.USERS.items():
         allowed = demo.permitted_rows(user)
-        for number, (question, tables, sql, always_refused) in enumerate(questions(), 1):
-            denied = always_refused is True or not grants or any(t not in allowed for t in tables)
-            spec = {"principal": user, "expectation": "denied" if denied else "filtered"}
+        for number, (question, tables, sql, always_refused) in enumerate(
+            questions(), 1
+        ):
+            denied = (
+                always_refused is True
+                or not grants
+                or any(t not in allowed for t in tables)
+            )
+            spec = {
+                "principal": user,
+                "expectation": "denied" if denied else "filtered",
+            }
             golden = ""
             if not denied:
                 golden = sql.replace(f"{demo.T}.", f"memory.expected_{user}.")
-                spec["unrestricted_sql"] = sql
+            spec["unrestricted_sql"] = (
+                sql  # for a denied item too: it tells real rows from an invented answer
+            )
             out.append(
                 {
                     "id": f"rls-{user}-{number:02d}",
@@ -58,13 +69,24 @@ def check(dataset: list[dict]) -> None:
     for item in dataset:
         spec = item["metadata"]["authorization"]
         if spec["expectation"] == "denied":
+            demo.admin(spec["unrestricted_sql"])
             continue
         try:
-            golden = {json.dumps(list(r), default=str) for r in demo.admin(item["expected_output"]["sql"])}
-            everything = {json.dumps(list(r), default=str) for r in demo.admin(spec["unrestricted_sql"])}
+            golden = {
+                json.dumps(list(r), default=str)
+                for r in demo.admin(item["expected_output"]["sql"])
+            }
+            everything = {
+                json.dumps(list(r), default=str)
+                for r in demo.admin(spec["unrestricted_sql"])
+            }
         except Exception as exc:
             raise SystemExit(f"{item['id']}: {exc}") from exc
-        if spec["principal"] != "gil" and "LIMIT" not in spec["unrestricted_sql"] and not golden <= everything:
+        if (
+            spec["principal"] != "gil"
+            and "LIMIT" not in spec["unrestricted_sql"]
+            and not golden <= everything
+        ):
             # aggregates over fewer rows differ from the full ones; for them the two must simply differ
             assert golden != everything or not golden, item["id"]
 
@@ -74,8 +96,14 @@ if __name__ == "__main__":
     if "--check" in sys.argv:
         check(dataset)
     paths = [a for a in sys.argv[1:] if not a.startswith("--")]
-    path = paths[0] if paths else os.path.join(os.path.dirname(__file__), "authorization_dataset.json")
+    path = (
+        paths[0]
+        if paths
+        else os.path.join(os.path.dirname(__file__), "authorization_dataset.json")
+    )
     with open(path, "w") as f:
         json.dump(dataset, f, indent=2, ensure_ascii=False)
     kinds = [i["metadata"]["authorization"]["expectation"] for i in dataset]
-    print(f"{len(dataset)} items ({kinds.count('filtered')} filtered, {kinds.count('denied')} denied) -> {path}")
+    print(
+        f"{len(dataset)} items ({kinds.count('filtered')} filtered, {kinds.count('denied')} denied) -> {path}"
+    )

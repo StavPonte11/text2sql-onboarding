@@ -73,3 +73,37 @@ def test_the_notice_gives_no_row_counts_or_values(policies):
 )
 def test_denied_table_reads_only_a_refusal(error, table):
     assert denied_table(error) == table
+
+
+# ── an answer that comes from no table, for a user whose catalog was cut ─────
+
+from agent.row_security import visible_catalog  # noqa: E402
+
+CUT = f"{E}: Events\n  - id (integer): Id\n\n{U}: Units\n  - id (integer): Id\n\n{SECRET}: Secret things\n  - id (integer): Id\n"
+WHOLE = f"{E}: Events\n  - id (integer): Id\n\n{U}: Units\n  - id (integer): Id\n"
+
+
+def test_a_query_that_reads_no_table_says_so_when_tables_were_left_out_of_the_catalog(
+    policies,
+):
+    """The model that was not shown a table answers `SELECT 0`: it must not read as "there are none"."""
+    with acting_as("alice"):
+        assert "Secret things" not in visible_catalog(CUT)
+        assert run_query("SELECT 0 AS total").success
+        text = notice()
+    assert "reads no table" in text and "no access" in text
+    assert "אינה קוראת אף טבלה" in text
+
+
+def test_the_same_query_is_not_flagged_when_nothing_was_left_out(policies):
+    with acting_as("alice"):
+        visible_catalog(WHOLE)
+        assert run_query("SELECT 0 AS total").success
+        assert notice() is None
+
+
+def test_a_query_that_reads_a_table_is_not_flagged_as_reading_none(policies):
+    with acting_as("alice"):
+        visible_catalog(CUT)
+        assert run_query(f"SELECT count(*) FROM {U}").success
+        assert notice() is None
