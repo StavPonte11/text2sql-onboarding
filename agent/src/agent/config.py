@@ -67,6 +67,9 @@ class AgentSettings(BaseSettings):
     DEEP_AGENT_SEMANTIC_VALIDATION: Literal["always", "on_demand", "off"] | None = None
     DEEP_AGENT_VALIDATOR_MAX_ROUNDS: int | None = Field(default=None, gt=0)  # reviews per turn before submit stops requiring one; "none" = no limit
     DEEP_AGENT_TRAINING_MAX_MODEL_CALLS: int = Field(default=30, gt=0)  # training only: model calls per run, then no answer
+    # The secret llm-core sends with a user's request (x-jeen-mcp-service-secret): proof that the x-jeen-user-id
+    # header is to be believed. Used only while row security is on (agent.row_security.identity); unset = nobody can prove it.
+    MCP_SERVICE_SECRET: str | None = None
     JEEN_METADATA_CACHE_TTL_S: float = Field(default=300.0, ge=0)  # metadata read cache (0 disables)
     JEEN_METADATA_REUSE_SESSION: bool = True                       # keep one MCP session open per event loop
     # Prompts (see deep_agent/prompts/registry.py): Langfuse is the source of truth; the packaged .md files are the

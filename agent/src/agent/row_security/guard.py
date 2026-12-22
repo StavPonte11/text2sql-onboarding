@@ -306,6 +306,10 @@ def enable(row_security: RowSecurity) -> None:
     set_connection_guard(row_security.wrap)
 
 
+def is_enabled() -> bool:
+    return _active is not None
+
+
 def disable() -> None:
     global _active
     _active = None

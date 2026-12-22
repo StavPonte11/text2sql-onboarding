@@ -14,6 +14,7 @@ from langfuse import observe
 
 from agent.config import settings
 from agent.llm import UnknownModelError, available_models, check_model, selected_model
+from agent.row_security.identity import verified_caller
 from agent.utils.failures import run_failure
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,19 @@ def _with_selected_model(tool):
             return await tool(*args, **kwargs)
 
     return wrapper
+
+
+def _request_headers():
+    """The HTTP headers of the tool call being served; None without an HTTP request (stdio)."""
+    try:
+        return mcp.get_context().request_context.request.headers
+    except Exception:  # noqa: BLE001 — no request context
+        return None
+
+
+def _as_verified_caller(tool):
+    """With row security on, run the tool as the user a trusted service named (agent.row_security.identity)."""
+    return verified_caller(tool, _request_headers, lambda: settings.MCP_SERVICE_SECRET)
 
 
 @mcp.tool()
@@ -102,6 +116,7 @@ def completed_response(thread_id: str, result: dict, sql_query: str | None, trac
 @mcp.tool()
 @observe()
 @_with_selected_model
+@_as_verified_caller
 async def chat_with_agent(
     connection_id: int,
     query: str | None = None,
@@ -296,6 +311,7 @@ async def chat_with_agent(
 @mcp.tool()
 @observe()
 @_with_selected_model
+@_as_verified_caller
 async def deep_agent(
     connection_id: int,
     query: str | None = None,

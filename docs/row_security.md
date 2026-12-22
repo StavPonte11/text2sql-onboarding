@@ -124,8 +124,15 @@ Matching is by type, English column names and geometry profiling, so expect miss
 3. **Generation side:** hide unbound tables and sample values of restricted ones from the model.
 
 ## What is NOT covered yet (do not treat this as secure access control)
-1. **No verified identity.** `acting_as()` must be fed by authentication that does not exist yet on the agent
-   paths. Until then this must not be enabled for real users.
+1. **Identity, partly.** `agent/row_security/identity.py` wraps `chat_with_agent` and `deep_agent`: with row
+   security on, the user is the one a caller names in `x-jeen-user-id` **together with** the shared service secret
+   (`x-jeen-mcp-service-secret`, setting `MCP_SERVICE_SECRET`), the convention of `mcp-client-service`. A user
+   header without the secret, a wrong secret, the `user_id` argument and anything the model writes name nobody; no
+   verified user = the tool does not run. Checked over real HTTP and from threads and tasks. **Not done:** verifying
+   a user's own JWT (needs a JWT library the agent lacks: a dependency decision), the start-up call to `enable()`
+   with a Mirage provider (waits for the Mirage docs), and the policy provider is not connection-aware: bindings
+   are per connection in Jeen, `policy_for(principal)` takes none. `suggest_fixes` and saved threads are not under
+   the wrapper.
 2. **Data that reaches the model or user without a query:** catalog sample values and top values in prompts,
    value search, profiles, saved threads, traces, stored result files. Each must be withheld or filtered for
    restricted tables.
@@ -152,7 +159,7 @@ The fixed cost is two metadata round trips per query (rewrite itself about 1 ms)
 
 ## Next steps
 1. Team review of this design and the assumed filter format; get the Mirage API documentation.
-2. Identity propagation to the agent (prerequisite for enabling).
+2. Rest of identity: JWT path, start-up wiring, connection-aware policy (see "What is NOT covered").
 3. Withhold samples/profiles/value search for restricted tables (the catalog is filtered; see above).
 4. Start-up wiring behind a setting; check the user context survives LangGraph and thread pools (if it is
    lost, queries are refused, not run unfiltered).
