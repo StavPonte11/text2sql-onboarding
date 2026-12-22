@@ -12,6 +12,7 @@ import trino.exceptions
 from pydantic import BaseModel
 import urllib3
 from core.config import settings
+from core.connection_guard import get_connection_guard, guarded
 
 if not settings.TRINO_VERIFY:
     # Suppress unverified HTTPS warnings for dev internal endpoints
@@ -25,9 +26,10 @@ _thread_local = threading.local()
 
 def _reusable_connection():
     conn = getattr(_thread_local, "connection", None)
-    if conn is None:
+    if conn is None or getattr(_thread_local, "guard", None) is not get_connection_guard():
         conn = get_trino_connection()
         _thread_local.connection = conn
+        _thread_local.guard = get_connection_guard()
     return conn
 
 
@@ -83,7 +85,7 @@ def get_trino_connection(
             settings.TRINO_USER, settings.TRINO_PASSWORD
         )
 
-    return trino.dbapi.connect(
+    return guarded(trino.dbapi.connect(
         host=settings.TRINO_HOST,
         port=settings.TRINO_PORT,
         user=settings.TRINO_USER,
@@ -95,7 +97,7 @@ def get_trino_connection(
         timezone=settings.TRINO_TIMEZONE,
         verify=settings.TRINO_VERIFY,
         **({"session_properties": session_properties} if session_properties else {}),
-    )
+    ))
 
 
 FetchStrategy = Callable[[Any], tuple[list, int, bool]]  # cursor -> (rows, total rows, total exact?)

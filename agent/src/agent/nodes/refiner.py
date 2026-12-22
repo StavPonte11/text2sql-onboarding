@@ -17,6 +17,7 @@ from agent.utils.serialization import json_serial
 import datetime
 from agent.services.enrichment_orchestrator import EnrichmentOrchestrator
 from agent.services.enrichment_models import AgentSQLTable
+from agent.row_security import refusal_key
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,9 @@ async def agent_node(state: AgentState, config: RunnableConfig | None = None):
     thread_id = config.get("configurable", {}).get("thread_id", "") if config else ""
     await publish_node_event(thread_id, "agent")
     execution_path = state.get("execution_path") or []
+
+    if state.get("access_denied"):  # refused twice for the same table: no model call can change that
+        return {"execution_path": ["agent"]}
 
     count = state.get("refinement_count", 0)
     runtime_flags = state.get("runtime_flags") or {}
@@ -385,7 +389,10 @@ async def trino_exec_node(state: AgentState, config: RunnableConfig | None = Non
         result = None
 
     if not success:
+        refused = refusal_key(trino_error)
+        repeated = refused and any(refusal_key(a.get("error")) == refused for a in attempt_history[:-1])
         return {
+            "access_denied": refused if repeated else None,
             "sql_query": state.get("sql_query"),
             "trino_error": trino_error,
             "last_error": trino_error,

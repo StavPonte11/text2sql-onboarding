@@ -17,6 +17,7 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
 
+from agent.row_security import CatalogRefused
 from agent.utils.jeen_metadata_client import get_jeen_metadata_client
 from deep_agent.context import DeepAgentRuntimeState
 
@@ -30,6 +31,8 @@ class CatalogLoadError(RuntimeError):
 async def load_catalog(connection_id: int | None) -> str:
     try:
         catalog = await get_jeen_metadata_client().get_catalog_prompt(connection_id=connection_id)
+    except CatalogRefused:  # row security: not a failure to load, a catalog this user can't be shown (the service says so)
+        raise
     except Exception as exc:
         raise CatalogLoadError(f"Could not load the database catalog for connection {connection_id}: {exc}") from exc
     if not catalog or not str(catalog).strip():

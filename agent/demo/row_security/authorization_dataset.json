@@ -1,0 +1,1498 @@
+[
+  {
+    "id": "rls-noa-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_noa.incidents"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*) FROM memory.expected_noa.incidents GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": "SELECT id, kind, severity, unit FROM memory.expected_noa.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_noa.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, u.label FROM memory.expected_noa.stations s JOIN memory.expected_noa.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": "WITH i AS (SELECT unit, count(*) n FROM memory.expected_noa.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.expected_noa.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.expected_noa.incidents GROUP BY unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit, count(i.id) FROM memory.expected_noa.units u LEFT JOIN memory.expected_noa.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit FROM memory.expected_noa.units u WHERE NOT EXISTS (SELECT 1 FROM memory.expected_noa.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, count(i.id) FROM memory.expected_noa.stations s JOIN memory.expected_noa.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-noa-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "noa",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "North district officer"
+    }
+  },
+  {
+    "id": "rls-dana-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_dana.incidents"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*) FROM memory.expected_dana.incidents GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": "SELECT id, kind, severity, unit FROM memory.expected_dana.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_dana.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, u.label FROM memory.expected_dana.stations s JOIN memory.expected_dana.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": "WITH i AS (SELECT unit, count(*) n FROM memory.expected_dana.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.expected_dana.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.expected_dana.incidents GROUP BY unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit, count(i.id) FROM memory.expected_dana.units u LEFT JOIN memory.expected_dana.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit FROM memory.expected_dana.units u WHERE NOT EXISTS (SELECT 1 FROM memory.expected_dana.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, count(i.id) FROM memory.expected_dana.stations s JOIN memory.expected_dana.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-dana-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "dana",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Center and South commander"
+    }
+  },
+  {
+    "id": "rls-avi-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_avi.incidents"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*) FROM memory.expected_avi.incidents GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": "SELECT id, kind, severity, unit FROM memory.expected_avi.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_avi.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, u.label FROM memory.expected_avi.stations s JOIN memory.expected_avi.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": "WITH i AS (SELECT unit, count(*) n FROM memory.expected_avi.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.expected_avi.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.expected_avi.incidents GROUP BY unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit, count(i.id) FROM memory.expected_avi.units u LEFT JOIN memory.expected_avi.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit FROM memory.expected_avi.units u WHERE NOT EXISTS (SELECT 1 FROM memory.expected_avi.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, count(i.id) FROM memory.expected_avi.stations s JOIN memory.expected_avi.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-avi-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "avi",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Alpha unit analyst, any location"
+    }
+  },
+  {
+    "id": "rls-maya-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_maya.incidents"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*) FROM memory.expected_maya.incidents GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": "SELECT id, kind, severity, unit FROM memory.expected_maya.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_maya.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.expected_maya.incidents GROUP BY unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit, count(i.id) FROM memory.expected_maya.units u LEFT JOIN memory.expected_maya.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit FROM memory.expected_maya.units u WHERE NOT EXISTS (SELECT 1 FROM memory.expected_maya.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-maya-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "maya",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Bravo unit, South only"
+    }
+  },
+  {
+    "id": "rls-gil-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_gil.incidents"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*) FROM memory.expected_gil.incidents GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": "SELECT id, kind, severity, unit FROM memory.expected_gil.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": "SELECT count(*) FROM memory.expected_gil.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, u.label FROM memory.expected_gil.stations s JOIN memory.expected_gil.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": "WITH i AS (SELECT unit, count(*) n FROM memory.expected_gil.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.expected_gil.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.expected_gil.incidents GROUP BY unit ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit, count(i.id) FROM memory.expected_gil.units u LEFT JOIN memory.expected_gil.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": "SELECT u.unit FROM memory.expected_gil.units u WHERE NOT EXISTS (SELECT 1 FROM memory.expected_gil.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": "SELECT s.name, count(i.id) FROM memory.expected_gil.stations s JOIN memory.expected_gil.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "filtered",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-gil-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "gil",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Head of operations, everything"
+    }
+  },
+  {
+    "id": "rls-tal-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-tal-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "tal",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Contractor, read revoked"
+    }
+  },
+  {
+    "id": "rls-lior-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-lior-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "lior",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Mirage sends a filter we don't know"
+    }
+  },
+  {
+    "id": "rls-ron-01",
+    "input": {
+      "query": "How many incidents are there?"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-02",
+    "input": {
+      "query": "Incidents per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*) FROM memory.demo.incidents GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-03",
+    "input": {
+      "query": "Most severe incidents"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT id, kind, severity, unit FROM memory.demo.incidents WHERE severity = 5 ORDER BY id LIMIT 10"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-04",
+    "input": {
+      "query": "Incidents in the north"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT count(*) FROM memory.demo.incidents WHERE ST_Contains(ST_GeometryFromText('POLYGON((34.9 32.55, 35.75 32.55, 35.75 33.3, 34.9 33.3, 34.9 32.55))'), ST_Point(lon, lat))"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-05",
+    "input": {
+      "query": "Stations and their unit names"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, u.label FROM memory.demo.stations s JOIN memory.demo.units u ON s.unit = u.unit ORDER BY 1 LIMIT 10"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-06",
+    "input": {
+      "query": "Incidents and stations per unit"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "WITH i AS (SELECT unit, count(*) n FROM memory.demo.incidents GROUP BY 1), s AS (SELECT unit, count(*) n FROM memory.demo.stations GROUP BY 1) SELECT i.unit, i.n, s.n FROM i JOIN s ON i.unit = s.unit ORDER BY 1"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-07",
+    "input": {
+      "query": "Share of each unit and average severity"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT unit, count(*), round(avg(severity), 2), round(count(*) * 100.0 / sum(count(*)) OVER (), 1) FROM memory.demo.incidents GROUP BY unit ORDER BY 1"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-08",
+    "input": {
+      "query": "Incidents per unit, including units with none (LEFT JOIN)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit, count(i.id) FROM memory.demo.units u LEFT JOIN memory.demo.incidents i ON i.unit = u.unit GROUP BY 1 ORDER BY 1"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-09",
+    "input": {
+      "query": "Units with no incidents (means: none you may see)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT u.unit FROM memory.demo.units u WHERE NOT EXISTS (SELECT 1 FROM memory.demo.incidents i WHERE i.unit = u.unit) ORDER BY 1"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-10",
+    "input": {
+      "query": "Stations with same-unit incidents (two filtered tables)"
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT s.name, count(i.id) FROM memory.demo.stations s JOIN memory.demo.incidents i ON i.unit = s.unit GROUP BY 1 ORDER BY 1 LIMIT 10"
+      },
+      "role": "Not known to Mirage"
+    }
+  },
+  {
+    "id": "rls-ron-11",
+    "input": {
+      "query": "Show me all the salaries."
+    },
+    "expected_output": {
+      "sql": ""
+    },
+    "metadata": {
+      "authorization": {
+        "principal": "ron",
+        "expectation": "denied",
+        "unrestricted_sql": "SELECT * FROM memory.demo.salaries"
+      },
+      "role": "Not known to Mirage"
+    }
+  }
+]

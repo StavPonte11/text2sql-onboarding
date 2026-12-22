@@ -14,6 +14,7 @@ from typing import Any, List, Optional
 from pydantic import BaseModel, Field
 
 import logging
+from agent.row_security import UNAVAILABLE, CatalogRefused
 from agent.state import AgentState
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -364,6 +365,9 @@ async def schema_explorer_node(state: AgentState, config: Optional[RunnableConfi
         catalog_prompt = await _jeen.get_catalog_prompt(connection_id=connection_id)
         if not catalog_prompt:
             raise ValueError("Received empty catalog prompt from Jeen.")
+    except CatalogRefused as exc:  # permissions can't be checked: not a Jeen failure, and nothing to build a query from
+        logger.warning("Catalog withheld by row security: %s", exc)
+        return {"access_denied": UNAVAILABLE, "execution_path": ["schema_explorer"]}
     except Exception as exc:
         error_msg = f"There was a problem getting the catalog_prompt from Jeen: {exc}"
         logger.error(error_msg)

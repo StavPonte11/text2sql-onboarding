@@ -39,6 +39,7 @@ from agent.utils.redis_publisher import publish_node_event
 from deep_agent import observability
 from deep_agent.agent import create_deep_agent
 from agent.utils.failures import run_failure
+from agent.row_security import UNAVAILABLE, CatalogRefused, denied_message, notice
 from deep_agent.answer.render import render_markdown
 from deep_agent.context import DeepAgentContext, current_turn
 from deep_agent.prompts.registry import PROMPT_KEYS, load_prompt
@@ -251,6 +252,10 @@ async def run_deep_chat(
         state = (await agent.aget_state(config)).values
         final_result = {"status": "no_answer", "executed": False,
                         "error": f"stopped after {timeout_s:g}s: the caller does not wait longer"}
+    except CatalogRefused:  # permissions can't be checked: nothing was run, and the user is told so in plain words
+        logger.warning("deep agent run %s: the catalog is withheld by row security", thread_id)
+        state = {"access_denied": UNAVAILABLE}
+        final_result = {"status": "no_answer", "executed": False, "model_note": denied_message(UNAVAILABLE)}
     except Exception as exc:  # e.g. the model server answered 500: a reply that says so, not an error page
         logger.exception("deep agent run %s failed", thread_id)
         try:
@@ -267,4 +272,8 @@ async def run_deep_chat(
     observability.score_run(trace_id, observability.run_metrics(current_turn(state.get("messages") or []),
                                                                time.perf_counter() - start, final_result))
     observability.flush()
-    return to_response(thread_id, final_result, trace_id, execution_path)
+    response = to_response(thread_id, final_result, trace_id, execution_path)
+    refused_for_good = bool(state.get("access_denied"))  # the run's message already says it: no second notice
+    if (permissions_note := notice()) and response.get("summary") and not refused_for_good:  # added by code, whatever the model wrote
+        response["summary"] = f"{response['summary']}\n\n{permissions_note}"
+    return response
