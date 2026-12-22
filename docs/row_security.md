@@ -52,13 +52,28 @@ The filter is applied to each table before anything else, so every query answers
   answer of both agents (structured `finalizer_node`, deep `run_deep_chat`) whenever a filter was applied or a
   table was refused during the request. It names the tables, gives no row counts, and does not depend on what the
   model wrote. Reason: in end-to-end runs the model wrote things like "this is the total number of incidents in the
-  country" for a user who sees a quarter of them. Known noise: a table the model tried and abandoned (a view it
-  guessed) is listed as "no access" too. Removing views and ungranted tables from a restricted user's catalog
-  would fix that and is the better answer.
+  country" for a user who sees a quarter of them. Views and tables the user has no rule for are no longer in
+  their catalog (below), so the model no longer tries them and the notice no longer lists tables it only tried.
 - **A refusal for good stops the structured agent.** The same table refused twice (or "permissions could not be
   checked" twice) ends the run with a plain message instead of retrying (`access_denied` in the graph). A different
-  table refused is still recoverable (view, then base table). The deep agent is not stopped by code yet: it
-  usually gives up on its own, but runs of up to 300 s were seen.
+  table refused is still recoverable (view, then base table). The deep agent has the same stop, as a middleware
+  (`deep_agent/middleware/refusal_stop.py`, main agent and subagents): before the next model call it looks at this
+  turn's tool results and ends the run when one refusal appears twice. Both agents also end with the same plain
+  message when the catalog can't be loaded because permissions can't be checked.
+- **The model is shown only the user's tables** (`row_security/catalog.py`, applied in
+  `JeenMetadataClient.get_catalog_prompt`, so both agents get it): tables with no rule for the user are removed
+  with their columns; relationship lines that name any other table are removed; and the lists of values
+  (`— values (all): ...`) of a table that has a row filter are removed, because they hold the values of rows the
+  user may not see. It fails closed: while row security is on, no verified user, no policy, or a catalog format it
+  cannot read raises instead of returning the whole catalog. This is defence in depth and fewer wasted queries;
+  the guard at execution is still the boundary.
+- **A hidden table must not read as a missing one.** In a real run, after tables were removed from the catalog,
+  the model answered `SELECT 0` / `SELECT NULL` ("there are no incidents") for users who simply had no access: the
+  same wrong message as before, now with no query refused to give the notice something to say. A note added to the
+  catalog asked the model to say "no access"; `gpt-oss-120b` ignored it. So code does it: when the catalog was cut
+  and a query reads no table, the notice says the answer is not from data and the user may lack access
+  (`Notes.read_no_table`). Option for the team: keep hidden tables in the catalog as "no access" stubs; the model
+  would then refuse by itself, at the price of telling every user which table names exist.
 
 ## Research behind the choices
 - A filter in a subquery is not a security barrier by itself: an optimiser may evaluate the caller's predicate
@@ -114,8 +129,8 @@ Matching is by type, English column names and geometry profiling, so expect miss
 2. **Data that reaches the model or user without a query:** catalog sample values and top values in prompts,
    value search, profiles, saved threads, traces, stored result files. Each must be withheld or filtered for
    restricted tables.
-3. **Generation side:** the model is not told what it may use. Refusals come back as query errors it can react
-   to. Catalog filtering and fully qualified names in prompts are still to do.
+3. **Generation side:** the catalog is filtered (above). Still to do: value search, table profiles and sample rows
+   for restricted tables, and the format of the real Jeen catalog beyond what the repo's own parser reads.
 4. **Other clients:** code that connects to Trino without `core.trino` (e.g. `backend/app/infra_init.py`), and
    anyone with the service credentials, is not restricted. Only Trino-side control could do that.
 5. **Trino versions:** the no-leak behaviour of filtered subqueries is tested, not guaranteed. Run the live
@@ -138,11 +153,13 @@ The fixed cost is two metadata round trips per query (rewrite itself about 1 ms)
 ## Next steps
 1. Team review of this design and the assumed filter format; get the Mirage API documentation.
 2. Identity propagation to the agent (prerequisite for enabling).
-3. Withhold samples/profiles for restricted tables; filter the catalog.
+3. Withhold samples/profiles/value search for restricted tables (the catalog is filtered; see above).
 4. Start-up wiring behind a setting; check the user context survives LangGraph and thread pools (if it is
    lost, queries are refused, not run unfiltered).
-5. Authorization cases in jarvis-evaluation-service: an unauthorized row in any result fails the case.
-6. A code stop for the deep agent on repeated refusals (a middleware), and views/ungranted tables out of the catalog.
+5. Run the authorization dataset (`agent/demo/row_security/authorization_dataset.py`, 88 items) through
+   jarvis-evaluation-service (branch `feat/authorization-evaluation`, its `docs/authorization-evaluation.md`). That
+   needs the agent to act as the item's principal, i.e. step 2.
+6. A deliberate answer to "answered from no table" in the reviewer (the code notice is a floor, not a fix).
 
 ## Tests
     docker run --rm -p 58080:8080 trinodb/trino:443
