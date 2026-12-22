@@ -17,6 +17,7 @@ from agent.row_security.guard import (
     refusal_key,
     visible_catalog,
 )
+from agent.row_security.startup import enable_from_settings
 
 __all__ = [
     "UNAVAILABLE",
@@ -27,6 +28,7 @@ __all__ = [
     "denied_table",
     "disable",
     "enable",
+    "enable_from_settings",
     "notice",
     "refusal_key",
     "visible_catalog",

@@ -14,6 +14,7 @@ from langfuse import observe
 
 from agent.config import settings
 from agent.llm import UnknownModelError, available_models, check_model, selected_model
+from agent.row_security import enable_from_settings
 from agent.row_security.identity import verified_caller
 from agent.utils.failures import run_failure
 
@@ -417,5 +418,6 @@ for _tool in mcp._tool_manager.list_tools():
 
 
 if __name__ == "__main__":
+    enable_from_settings(settings)
     mcp.run(transport="stdio")
 

@@ -95,6 +95,22 @@ Unknown content denies the table. Answers are cached 30 s, so revocation takes u
 cached and stale answers are not reused. When the real documentation arrives, expect to change `_filters()`
 and `_fetch()`; `policy.py` and the rewriter should not need to.
 
+What the mock shows and does not (`tests/row_security/test_mirage_mock_contract.py` runs our requests through the
+mock's own matchers, from a copy of its mapping in `tests/row_security/fixtures/`): the request we send is one it
+accepts; it knows one user (`test@example.com`, so any other user gets no policy); its only entities are
+`Batteries` and `DavidBatteries`, nothing geographic; "permitted with no filters" is denied unless the table's
+binding says `allow_unfiltered`. Open questions for Mirage: where geographic restrictions live, what a
+`digitalFilters` item looks like (and what `withFiltersNames=true` adds), what `policyId` 1-4, `embed`
+(`dynamicTags`, `shosim`) and `ttl` mean, the user key (email or id).
+
+### Turning it on (`agent/row_security/startup.py`, called from `agent.main`)
+Off unless `ROW_SECURITY_ENABLED=true`. When on, start-up fails unless `MIRAGE_URL`, `MIRAGE_API_KEY`,
+`MCP_SERVICE_SECRET`, `JEEN_METADATA_MCP_KEY`, `JEEN_METADATA_CONNECTION_ID` and the Jeen API root are set (the
+root is `ROW_SECURITY_JEEN_API_URL`, or `JEEN_METADATA_MCP_URL` without `/api/mcp`). Optional: `MIRAGE_VERSION`
+(7), `MIRAGE_REALITY_ID` (REAL0), `MIRAGE_IS_REAL` (true), `MIRAGE_POLICY_ID` (1), `MIRAGE_CACHE_TTL_S` (30).
+Bindings are read for the configured connection only; a request for another connection finds no bound table and
+is denied. Over stdio there are no headers, so every request is refused while it is on.
+
 ## Jeen Metadata integration
 Jeen Metadata holds the mapping: table -> Mirage entity, location columns, filter columns. Administrators
 declare it (`PUT /api/rls/data-bindings`, branch `feat/row-security-bindings` in jeen-metadata; no UI yet) and
@@ -159,9 +175,9 @@ The fixed cost is two metadata round trips per query (rewrite itself about 1 ms)
 
 ## Next steps
 1. Team review of this design and the assumed filter format; get the Mirage API documentation.
-2. Rest of identity: JWT path, start-up wiring, connection-aware policy (see "What is NOT covered").
+2. Rest of identity: JWT path, per-request connection (start-up wiring is done: see "Turning it on").
 3. Withhold samples/profiles/value search for restricted tables (the catalog is filtered; see above).
-4. Start-up wiring behind a setting; check the user context survives LangGraph and thread pools (if it is
+4. Check the user context survives LangGraph and thread pools (if it is
    lost, queries are refused, not run unfiltered).
 5. Run the authorization dataset (`agent/demo/row_security/authorization_dataset.py`, 88 items) through
    jarvis-evaluation-service (branch `feat/authorization-evaluation`, its `docs/authorization-evaluation.md`). That

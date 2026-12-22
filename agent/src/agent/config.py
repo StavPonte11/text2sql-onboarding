@@ -70,6 +70,17 @@ class AgentSettings(BaseSettings):
     # The secret llm-core sends with a user's request (x-jeen-mcp-service-secret): proof that the x-jeen-user-id
     # header is to be believed. Used only while row security is on (agent.row_security.identity); unset = nobody can prove it.
     MCP_SERVICE_SECRET: str | None = None
+    # Row-level security (agent.row_security): off unless ROW_SECURITY_ENABLED. When on, the agent will not start
+    # without the settings below, and a user's queries are limited to what Mirage permits.
+    ROW_SECURITY_ENABLED: bool = False
+    MIRAGE_URL: str | None = None
+    MIRAGE_API_KEY: str | None = None
+    MIRAGE_VERSION: str = "7"
+    MIRAGE_REALITY_ID: str = "REAL0"
+    MIRAGE_IS_REAL: bool = True
+    MIRAGE_POLICY_ID: str = "1"
+    MIRAGE_CACHE_TTL_S: float = Field(default=30.0, ge=0)  # the longest a revocation can take to apply
+    ROW_SECURITY_JEEN_API_URL: str | None = None  # root of Jeen Metadata's API; unset = JEEN_METADATA_MCP_URL without /api/mcp
     JEEN_METADATA_CACHE_TTL_S: float = Field(default=300.0, ge=0)  # metadata read cache (0 disables)
     JEEN_METADATA_REUSE_SESSION: bool = True                       # keep one MCP session open per event loop
     # Prompts (see deep_agent/prompts/registry.py): Langfuse is the source of truth; the packaged .md files are the

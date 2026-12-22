@@ -1,0 +1,77 @@
+{
+  "id" : "15e3acac-8dc5-44e6-92cb-57b375a619b9",
+  "request" : {
+    "urlPathPattern" : "/users/[^/]+/permissions",
+    "method" : "GET",
+    "headers" : {
+      "X-Mirage-Version" : {
+        "equalTo" : "7"
+      },
+      "X-Reality-Id" : {
+        "matches" : "^(REAL0|REAL1|Real0|Real1)$"
+      },
+      "X-Is-Real" : {
+        "matches" : "^(true|false)$"
+      },
+      "X-Mirage-Key" : {
+        "matches" : "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+      }
+    },
+    "queryParameters" : {
+      "withSystemEntities" : {
+        "equalTo" : "false"
+      },
+      "entityIds" : {
+        "matches" : ".*"
+      },
+      "policyId" : {
+        "matches" : "^(1|2|3|4)$"
+      },
+      "embed" : {
+        "matches" : "^(dynamicTags|shosim|groups)$"
+      },
+      "withFiltersNames" : {
+        "matches" : "^(true|false)$"
+      }
+    }
+  },
+  "response" : {
+    "status" : 200,
+    "jsonBody" : {
+      "test@example.com" : {
+        "ttl" : "24/08/2021 15:10:55",
+        "realityId" : "REAL0",
+        "permissions" : {
+          "Batteries" : {
+            "policyId" : "1",
+            "EDIT" : {
+              "name" : "עריכה",
+              "isPermitted" : true,
+              "digitalFilters" : [ ]
+            },
+            "READ" : {
+              "name" : "קריאה",
+              "isPermitted" : true,
+              "digitalFilters" : [ ]
+            }
+          },
+          "DavidBatteries" : {
+            "policyId" : "1",
+            "READ" : {
+              "name" : "קריאה",
+              "isPermitted" : false,
+              "digitalFilters" : [ ]
+            }
+          }
+        }
+      }
+    },
+    "headers" : {
+      "Content-Type" : "application/json"
+    }
+  },
+  "uuid" : "15e3acac-8dc5-44e6-92cb-57b375a619b9",
+  "persistent" : true,
+  "priority" : 2,
+  "insertionIndex" : 0
+}
